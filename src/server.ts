@@ -1,5 +1,7 @@
 import { McpServer, type RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import type { CallToolResult, ServerRequest, ServerNotification } from "@modelcontextprotocol/sdk/types.js";
+import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/protocol.js";
 import { z } from "zod";
 import { GiteaClient } from "./gitea-client.js";
 import { GitLabClient } from "./gitlab-client.js";
@@ -10,6 +12,8 @@ import {
   UpdateIssueSchema,
   DeleteIssueSchema,
   SearchIssuesSchema,
+  AddIssueAssigneesSchema,
+  RemoveIssueAssigneesSchema,
   ListCommentsSchema,
   CreateCommentSchema,
   UpdateCommentSchema,
@@ -58,11 +62,26 @@ import {
   IsPullMergedSchema,
   ListPullCommitsSchema,
   ListPullFilesSchema,
+  ListPullReviewsSchema,
+  GetPullReviewSchema,
+  CreatePullReviewSchema,
+  UpdatePullReviewSchema,
+  ResolveReviewCommentSchema,
+  ReplyReviewCommentSchema,
+  ListPullReviewCommentsSchema,
+  ListBranchesSchema,
+  GetBranchSchema,
+  CreateBranchSchema,
+  DeleteBranchSchema,
+  CompareCommitsSchema,
   ListActionRunsSchema,
   GetActionRunSchema,
   CancelActionRunSchema,
   RerunActionRunSchema,
   RerunActionRunFailedJobsSchema,
+  ListWorkflowJobsSchema,
+  GetWorkflowJobLogsSchema,
+  DeleteWorkflowRunSchema,
   ListReleasesSchema,
   GetReleaseSchema,
   GetReleaseByTagSchema,
@@ -70,6 +89,7 @@ import {
   UpdateReleaseSchema,
   DeleteReleaseSchema,
   UpdateRepoSchema,
+  ForkRepositorySchema,
   ListWikiPagesSchema,
   GetWikiPageSchema,
   CreateWikiPageSchema,
@@ -78,10 +98,16 @@ import {
   ListWikiRevisionsSchema,
   ListProjectsSchema,
   GetProjectSchema,
+  GetFileContentsSchema,
+  SearchCodeSchema,
+  CherryPickCommitSchema,
+  RevertCommitSchema,
+  ListMergeQueueSchema,
 } from "./tools.js";
-import { parseRemotes, selectRemote, resolveGitConfigPath, discoverCredentialsForHost, discoverGitLabCredentialsForHost, stripUrlUserInfo } from "./git-config.js";
+import { parseRemotes, selectRemote, resolveGitConfigPath, resolveGitRepositoryDir, discoverCredentialsForHost, discoverGitLabCredentialsForHost, stripUrlUserInfo } from "./git-config.js";
 import type { DiscoverCredentialsForHostOptions, DiscoverCredentialsForHostResult } from "./git-config.js";
 import type { CandidateCredential } from "./credentials.js";
+import { TOOL_VERSION_GATES, isVersionBelow, formatVersionGateMessage } from "./version-gate.js";
 
 import { readFile, realpath, open } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
@@ -106,7 +132,10 @@ const pkg = require("../package.json") as { version: string };
 //      .ssh/.aws/.gnupg homes, /proc, /sys, /dev — defense-in-depth even for
 //      roots that legitimately contain them.
 //   3. extension allow-list — only common attachment document/image/archive/
-//      log/text types, so executables and key material never enter memory.
+//      log/text types (structured config formats — .json/.yml/.yaml/.xml —
+//      are deliberately excluded: they are the carrier format for credential
+//      dumps such as service-account.json, hosts.yml, settings.xml,
+//      auth.json), so executables and key material never enter memory.
 //   4. size cap — the file is opened ONCE and size + bytes are read from the
 //      same handle (stat(path) + readFile(path) would let the entry be
 //      swapped between check and use — the TOCTOU class flagged for
@@ -119,10 +148,10 @@ const pkg = require("../package.json") as { version: string };
 /** Hard size cap for one uploaded file: 50 MiB (instances commonly cap at 4-32 MiB and fail 413/422). */
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 
-/** Filename extensions allowed for uploads (lowercase, leading dot). */
+/** Filename extensions allowed for uploads (lowercase, leading dot). Structured config formats (.json/.yml/.yaml/.xml) are deliberately absent (audit F6): they are the carrier format for credential dumps (service-account.json, hosts.yml, settings.xml, auth.json) and have no business as issue attachments. */
 const UPLOAD_EXTENSIONS = new Set([
-  // text
-  ".txt", ".md", ".log", ".csv", ".tsv", ".json", ".xml", ".yaml", ".yml",
+  // plain text
+  ".txt", ".md", ".log", ".csv", ".tsv",
   // documents
   ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt", ".ods", ".odp",
   // images
@@ -144,15 +173,33 @@ function isSensitiveUploadPath(canonical: string): boolean {
   if (/(^|[-_.])git[-_.]?(config|credentials|ignore|attributes|modules)$/.test(base)) return true;
   if (/(^|[-_.])(id_rsa|id_ed25519|id_ecdsa|identity|authorized_keys|known_hosts)$/.test(base)) return true;
   if (/\.(pem|key|p12|pfx|kdbx|keystore|jks)$/.test(base)) return true;
+  // Credential-carrier basenames (audit F6): rejected on the NAME before the
+  // extension check ever runs. The wildcard patterns cover the structured
+  // configs the extension allow-list no longer admits plus extensionless or
+  // renamed credential dumps; the exact names are the common tool configs
+  // (gh hosts.yml, maven settings.xml, container auth.json).
+  if (
+    base.includes("credential") ||
+    base.includes("service-account") ||
+    base.includes("secret") ||
+    base.includes("token")
+  ) {
+    return true;
+  }
+  if (base === "hosts.yml" || base === "settings.xml" || base === "auth.json") return true;
   const lower = canonical.toLowerCase();
+  // realpath returns platform separators (backslashes on win32); normalize to
+  // "/" so the pseudo-filesystem prefixes and home-dir suffixes below match on
+  // every platform — a backslash path must not bypass this deny-list layer.
+  const norm = lower.replace(/\\/g, "/");
   // A path inside a `.git` directory (e.g. `<root>/repo.git/config`) is VCS
   // metadata — reject on the directory component, not just the basename.
-  if (lower.split(/[\\/]+/).some((seg) => seg === ".git" || seg.endsWith(".git"))) return true;
-  if (lower.startsWith("/proc/") || lower === "/proc") return true;
-  if (lower.startsWith("/sys/") || lower === "/sys") return true;
-  if (lower.startsWith("/dev/") || lower === "/dev") return true;
+  if (norm.split(/[\\/]+/).some((seg) => seg === ".git" || seg.endsWith(".git"))) return true;
+  if (norm.startsWith("/proc/") || norm === "/proc") return true;
+  if (norm.startsWith("/sys/") || norm === "/sys") return true;
+  if (norm.startsWith("/dev/") || norm === "/dev") return true;
   const homeSuffix = ["/.ssh/", "/.aws/", "/.gnupg/", "/.docker/"];
-  if (homeSuffix.some((suffix) => lower.includes(suffix))) return true;
+  if (homeSuffix.some((suffix) => norm.includes(suffix))) return true;
   return false;
 }
 
@@ -213,7 +260,7 @@ async function readUploadFile(filePath: string): Promise<{ data: Uint8Array<Arra
   }
   const ext = extnameLower(canonical);
   if (!UPLOAD_EXTENSIONS.has(ext)) {
-    throw new Error(`Attachment upload rejected: extension '${ext || "(none)"}' is not in the upload allow-list (text, documents, images, archives, patches).`);
+    throw new Error(`Attachment upload rejected: extension '${ext || "(none)"}' is not in the upload allow-list (plain text, documents, images, archives, patches — structured configs are rejected).`);
   }
   // Open the file once and read size + bytes from the SAME handle: stat(path)
   // followed by readFile(path) would let a symlink be swapped between the two
@@ -254,7 +301,7 @@ export interface ServerDeps {
 
 /**
  * The hosting platform this server process serves. One process serves one
- * platform: `server.ts` wires the same 70 shared tools (68 business tools
+ * platform: `server.ts` wires the same 93 shared tools (91 business tools
  * plus `resolve_repo` and `list_my_repos`) onto either `GiteaClient` or
  * `GitLabClient`, plus that platform's configure/status diagnostic pair
  * (`configure_gitea`+`gitea_status` vs `configure_gitlab`+`gitlab_status`).
@@ -262,6 +309,57 @@ export interface ServerDeps {
  * entries).
  */
 export type Platform = "gitea" | "gitlab";
+
+/**
+ * The result shape every tool handler returns. Aliased to the SDK's
+ * `CallToolResult` (not a hand-rolled interface) so a gate-wrapped handler
+ * type-checks against `server.registerTool`'s callback, whose return type
+ * carries an index signature that plain interfaces lack (review r1 P1).
+ */
+export type ToolCallResult = CallToolResult;
+
+/**
+ * A registered tool's handler: parsed input in (generic — matches the type
+ * `registerTool` derives from the Zod schema), the SDK's `RequestHandlerExtra`
+ * through, `CallToolResult` out.
+ */
+export type ToolCallHandler<I = Record<string, unknown>> = (
+  input: I,
+  extra: RequestHandlerExtra<ServerRequest, ServerNotification>,
+) => Promise<CallToolResult>;
+
+/**
+ * Version-gate wrapper factory (dependency-injected twin of the
+ * `withVersionGate(toolName, handler)` binding created inside `createServer`).
+ * On the Gitea platform the returned wrapper checks the tool against
+ * `TOOL_VERSION_GATES` before executing the handler: a tool with no registry
+ * entry passes through without a version probe; a registered tool on an
+ * older connected server short-circuits with a friendly `isError` message
+ * (required version, detected version, capability, fallback) instead of an
+ * opaque API error. A null or unparsable server version FAILS OPEN — the
+ * real server response stays authoritative. On the GitLab platform the
+ * handler passes through unchanged (no Gitea version applies).
+ */
+export function versionGateHandler<I>(
+  platform: Platform,
+  getServerVersion: () => Promise<string | null>,
+  toolName: string,
+  handler: ToolCallHandler<I>,
+): ToolCallHandler<I> {
+  if (platform === "gitlab") return handler;
+  return async (input, extra) => {
+    const gate = TOOL_VERSION_GATES[toolName];
+    if (!gate) return handler(input, extra);
+    const current = await getServerVersion();
+    if (isVersionBelow(current, gate.minVersion)) {
+      return {
+        content: [{ type: "text", text: formatVersionGateMessage(toolName, gate, current) }],
+        isError: true,
+      };
+    }
+    return handler(input, extra);
+  };
+}
 
 export async function createServer(
   baseUrl?: string,
@@ -293,6 +391,16 @@ export async function createServer(
     username: undefined as string | undefined,
     /** Whether git could be used for credential discovery (fix guidance for the status tool). */
     gitAvailable,
+    /**
+     * The host this process was bound to at startup (the constructor baseUrl
+     * — resolved by the CLI from `<PLATFORM>_BASE_URL` / `<PLATFORM>_REPO_URL`
+     * / the first git remote). Host-agnostic credentials — the env token and
+     * the bare `[<section>] token` config fallback — apply only while the
+     * active host is this one; `configure_gitea` / `configure_gitlab` pass it
+     * to re-discovery so a base_url switch to a foreign instance never
+     * carries them along.
+     */
+    boundBaseUrl: baseUrl as string | undefined,
   };
 
   const moduleDir = dirname(fileURLToPath(import.meta.url));
@@ -338,6 +446,26 @@ export async function createServer(
     }
     return { owner, repo };
   }
+
+  /**
+   * The connected Gitea server's version (cached on the client), or null when
+   * unknown. Only the Gitea platform invokes this — `versionGateHandler`
+   * returns GitLab handlers unwrapped without a version probe, and
+   * `gitea_status` is Gitea-only — and there the client is always a
+   * `GiteaClient`, the only client with this method.
+   */
+  const getServerVersion = (): Promise<string | null> => (client as GiteaClient).getServerVersion();
+
+  /**
+   * Version-gate wrapper for tool handlers (Gitea platform only; GitLab
+   * handlers pass straight through). Before the handler runs, the tool is
+   * checked against `TOOL_VERSION_GATES`: an older connected server gets a
+   * friendly, actionable isError message instead of an opaque API error, and
+   * an unknown server version fails open. Gated tool registrations wrap their
+   * handler with `withVersionGate("<tool>", handler)` at `registerTool` time.
+   */
+  const withVersionGate = <I,>(toolName: string, handler: ToolCallHandler<I>): ToolCallHandler<I> =>
+    versionGateHandler(platform, getServerVersion, toolName, handler);
 
   // ── Issue CRUD ──
 
@@ -393,7 +521,7 @@ export async function createServer(
     "update_issue",
     {
       description:
-        "Update one issue by `index` (PATCH: only provided fields change). RISK: passing `labels` REPLACES the entire label set (give the full desired ID list) — to change a single label use add_issue_labels/remove_issue_label instead. `state` is 'open' or 'closed'; set milestone by ID.",
+        "Update one issue by `index` (PATCH: only provided fields change). RISK: passing `labels` REPLACES the entire label set (give the full desired ID list) — to change a single label use add_issue_labels/remove_issue_label instead. `state` is 'open' or 'closed'; set milestone by ID. Optional `content_version` (from get_issue) enables optimistic locking on the body edit: the edit fails with 409 when the issue changed since your read — conflict detection needs Gitea 1.26+, older servers ignore the field and apply the edit unconditionally. To bulk-add/remove assignees WITHOUT replacing them use add_issue_assignees/remove_issue_assignees (Gitea 1.27.0+); `assignees` here REPLACES the whole set.",
       inputSchema: UpdateIssueSchema.shape,
     },
     async (input) => {
@@ -436,6 +564,40 @@ export async function createServer(
     },
   );
 
+  // ── Issue assignees (bulk add/remove; Gitea 1.27.0+) ──
+
+  server.registerTool(
+    "add_issue_assignees",
+    {
+      description:
+        "Assign one or more users to an issue IN ADDITION to the current assignees, by `index` (a pull request number works too — PR #N == Issue #N, the endpoint is shared). `assignees` is an array of usernames with repo access; unknown or unauthorized names fail 422. Returns the updated issue. Requires Gitea 1.27.0+ (older servers return a version-gate message — as a fallback, update_issue's `assignees` field sets assignees but REPLACES the entire set).",
+      inputSchema: AddIssueAssigneesSchema.shape,
+    },
+    withVersionGate("add_issue_assignees", async (input) => {
+      const { owner, repo } = resolve(input);
+      const issue = await client.addIssueAssignees(owner, repo, input.index, input.assignees);
+      return {
+        content: [{ type: "text", text: JSON.stringify(issue, null, 2) }],
+      };
+    }),
+  );
+
+  server.registerTool(
+    "remove_issue_assignees",
+    {
+      description:
+        "Remove one or more assignees from an issue by `index` (a pull request number works too — PR #N == Issue #N). `assignees` is an array of usernames; names not currently assigned are ignored by the server. Returns the updated issue. Requires Gitea 1.27.0+ (older servers return a version-gate message — as a fallback, update_issue's `assignees` field can clear assignees by passing the survivors only).",
+      inputSchema: RemoveIssueAssigneesSchema.shape,
+    },
+    withVersionGate("remove_issue_assignees", async (input) => {
+      const { owner, repo } = resolve(input);
+      const issue = await client.removeIssueAssignees(owner, repo, input.index, input.assignees);
+      return {
+        content: [{ type: "text", text: JSON.stringify(issue, null, 2) }],
+      };
+    }),
+  );
+
   // ── Comments ──
 
   server.registerTool(
@@ -474,7 +636,7 @@ export async function createServer(
     "update_comment",
     {
       description:
-        "Edit a comment by its `id` (NOT the issue `index` — get the id from list_comments). `body` is the full replacement Markdown. Only the comment author or a repo admin may edit (403 otherwise).",
+        "Edit a comment by its `id` (NOT the issue `index` — get the id from list_comments). `body` is the full replacement Markdown. Only the comment author or a repo admin may edit (403 otherwise). No optimistic locking: comment edits accept no `content_version` on any Gitea version (conflict detection exists only for update_issue bodies, Gitea 1.26+) — re-read list_comments right before editing so you do not clobber a newer edit.",
       inputSchema: UpdateCommentSchema.shape,
     },
     async (input) => {
@@ -508,7 +670,7 @@ export async function createServer(
     "create_issue_attachment",
     {
       description:
-        "Upload a local file as an attachment on an issue by its `index` (multipart/form-data). `file_path` reads a LOCAL file from the machine running gitea-mcp — confirm with the user before uploading any file. The path is confined: it must resolve inside the server's working directory (or GITEA_UPLOAD_ROOT), pass a filename-extension allow-list, avoid sensitive locations (.git, .env*, keys), and stay under a 50 MiB cap. Optional `name` overrides the stored filename (defaults to the file's basename). Returns the created attachment including its `id`. RISK: instances can disable attachments (404) and cap upload size (oversized files fail 413/422).",
+        "Upload a local file as an attachment on an issue by its `index` (multipart/form-data). `file_path` reads a LOCAL file from the machine running gitea-mcp — confirm with the user before uploading any file. The path is confined: it must resolve inside the server's working directory (or GITEA_UPLOAD_ROOT), pass a filename-extension allow-list (plain text, documents, images, archives, patches — structured configs like .json/.yml/.yaml/.xml are rejected), avoid sensitive locations (.git, .env*, keys) and credential-named files (*credential*, *service-account*, *secret*, *token*, hosts.yml, settings.xml, auth.json), and stay under a 50 MiB cap. Optional `name` overrides the stored filename (defaults to the file's basename). Returns the created attachment including its `id`. RISK: instances can disable attachments (404) and cap upload size (oversized files fail 413/422).",
       inputSchema: CreateIssueAttachmentSchema.shape,
     },
     async (input) => {
@@ -595,7 +757,7 @@ export async function createServer(
     "create_issue_comment_attachment",
     {
       description:
-        "Upload a local file as an attachment on one issue COMMENT by its `comment_id` (get the id from list_comments; multipart/form-data, same shape and rules as create_issue_attachment). `file_path` reads a LOCAL file from the machine running gitea-mcp — confirm with the user before uploading any file. The path is confined the same way (upload root, extension allow-list, sensitive locations, 50 MiB cap). Optional `name` overrides the stored filename (defaults to the file's basename). Returns the created attachment including its `id`. RISK: instances can disable attachments (404) and cap upload size (oversized files fail 413/422).",
+        "Upload a local file as an attachment on one issue COMMENT by its `comment_id` (get the id from list_comments; multipart/form-data, same shape and rules as create_issue_attachment). `file_path` reads a LOCAL file from the machine running gitea-mcp — confirm with the user before uploading any file. The path is confined the same way (upload root, extension allow-list without structured configs, sensitive locations and credential-named files rejected, 50 MiB cap). Optional `name` overrides the stored filename (defaults to the file's basename). Returns the created attachment including its `id`. RISK: instances can disable attachments (404) and cap upload size (oversized files fail 413/422).",
       inputSchema: CreateIssueCommentAttachmentSchema.shape,
     },
     async (input) => {
@@ -766,7 +928,7 @@ export async function createServer(
     "add_issue_dependency",
     {
       description:
-        "Make an issue depend on (be blocked by) another issue. `index` is the issue that gains the dependency; `dep_index` is the blocker. `dep_owner`/`dep_repo` default to the same repo but may point at another repo (requires the instance to enable AllowCrossRepositoryDependencies). Returns the target issue (the dependent one).",
+        "Make an issue depend on (be blocked by) another issue. `index` is the issue that gains the dependency; `dep_index` is the blocker. `dep_owner`/`dep_repo` default to the same repo but may point at another repo (requires the instance to enable AllowCrossRepositoryDependencies; on recent Gitea versions cross-repo dependencies are additionally restricted to the same owner by default). Returns the target issue (the dependent one).",
       inputSchema: AddIssueDependencySchema.shape,
     },
     async (input) => {
@@ -828,7 +990,7 @@ export async function createServer(
     "add_issue_block",
     {
       description:
-        "Make an issue block another issue. `index` is the blocker; `dep_index` becomes blocked by (dependent on) `index`. `dep_owner`/`dep_repo` default to the same repo but may point at another repo (requires AllowCrossRepositoryDependencies). Returns the blocker issue.",
+        "Make an issue block another issue. `index` is the blocker; `dep_index` becomes blocked by (dependent on) `index`. `dep_owner`/`dep_repo` default to the same repo but may point at another repo (requires AllowCrossRepositoryDependencies; on recent Gitea versions cross-repo blocks are additionally restricted to the same owner by default). Returns the blocker issue.",
       inputSchema: AddIssueBlockSchema.shape,
     },
     async (input) => {
@@ -1040,7 +1202,7 @@ export async function createServer(
     "list_pull_requests",
     {
       description:
-        "List pull requests in one Gitea repository. Paginated: page is 1-based, limit <= 100; keep paging until a page returns fewer than `limit`. Filters: state (default open), labels (comma-separated NAMES), sort, milestone. Example: list_pull_requests({ state: 'open', page: 1, limit: 50 }). Cross-repo PR search uses search_issues({ type: 'pulls' }).",
+        "List pull requests in one Gitea repository. Paginated: page is 1-based, limit <= 100; keep paging until a page returns fewer than `limit`. Filters: labels (comma-separated NAMES), sort, milestone. `state` is ALWAYS sent explicitly and defaults to 'open' — Gitea 29.0 changed the server-side default from all to open (go-gitea/gitea#40078), so the explicit default keeps the result set identical on every version; pass state='all' (or 'closed') for closed/merged PRs. Example: list_pull_requests({ state: 'open', page: 1, limit: 50 }). Cross-repo PR search uses search_issues({ type: 'pulls' }).",
       inputSchema: ListPullRequestsSchema.shape,
     },
     async (input) => {
@@ -1088,7 +1250,7 @@ export async function createServer(
     "update_pull_request",
     {
       description:
-        "Update one pull request by `index` (PATCH: only provided fields change). Set `state` to 'closed' to close a PR WITHOUT merging (reopens with 'open'). RISK: passing `labels` REPLACES the entire label set (give the full desired ID list); `base` retargets the PR and is rarely reversible. To change a single label use add_issue_labels/remove_issue_label (PR #N == Issue #N — label endpoints are shared).",
+        "Update one pull request by `index` (PATCH: only provided fields change). Set `state` to 'closed' to close a PR WITHOUT merging (reopens with 'open'). Optional `content_version` (from get_pull_request) enables optimistic locking on the body edit — a mismatch fails 409; requires Gitea 1.26+, older servers ignore it and the edit applies unconditionally. RISK: passing `labels` REPLACES the entire label set (give the full desired ID list); `base` retargets the PR and is rarely reversible. To change a single label use add_issue_labels/remove_issue_label (PR #N == Issue #N — label endpoints are shared).",
       inputSchema: UpdatePullRequestSchema.shape,
     },
     async (input) => {
@@ -1104,7 +1266,7 @@ export async function createServer(
     "merge_pull_request",
     {
       description:
-        "Merge a pull request by `index`. `Do` selects the strategy: 'merge' (merge commit), 'squash' (single commit), 'rebase' (rebase + fast-forward), 'rebase-merge' (rebase + merge commit). Optional `MergeTitleField`/`MergeMessageField` customize the merge commit; `SHA` guards against branch drift. IRREVERSIBLE — confirm the index, strategy, and that the PR is mergeable (get_pull_request `mergeable: true`) with the user BEFORE merging. Check is_pull_merged first if unsure.",
+        "Merge a pull request by `index`. `Do` selects the strategy: 'merge' (merge commit), 'squash' (single commit), 'rebase' (rebase + fast-forward), 'rebase-merge' (rebase + merge commit). Optional `merge_title`/`merge_message` (preferred aliases of the wire-level `MergeTitleField`/`MergeMessageField`) customize the merge commit's title/body; when omitted the message is composed by the SERVER, and its default changed in Gitea 29.0 for squash merges (go-gitea/gitea#39816) — set both explicitly when the exact commit message matters. `SHA` guards against branch drift. IRREVERSIBLE — confirm the index, strategy, and that the PR is mergeable (get_pull_request `mergeable: true`) with the user BEFORE merging. Check is_pull_merged first if unsure.",
       inputSchema: MergePullRequestSchema.shape,
     },
     async (input) => {
@@ -1152,7 +1314,7 @@ export async function createServer(
     "list_pull_files",
     {
       description:
-        "List the files changed in one pull request by its `index`. Paginated (page 1-based, limit <= 100). Each entry has `filename`, `status` (added/modified/deleted/renamed), `additions`, `deletions`, `changes`, and `html_url`. Use to understand a PR's diff scope before reviewing or merging.",
+        "List the files changed in one pull request by its `index`. Paginated (page 1-based, limit <= 100). Each entry has `filename`, `status` (added/modified/deleted/renamed), `additions`, `deletions`, `changes`, and `html_url`. Use to understand a PR's diff scope before reviewing or merging — create_pull_review line comments need these exact filenames.",
       inputSchema: ListPullFilesSchema.shape,
     },
     async (input) => {
@@ -1162,6 +1324,214 @@ export async function createServer(
         content: [{ type: "text", text: JSON.stringify(files, null, 2) }],
       };
     },
+  );
+
+  // ── Branches ──
+
+  server.registerTool(
+    "list_branches",
+    {
+      description:
+        "List branches in one Gitea repository. Paginated: page is 1-based, limit <= 100. Each entry has `name`, the head `commit`, and protection flags (`protected`, `user_can_push`, `user_can_merge`). Use to discover branch names before PR creation or comparison.",
+      inputSchema: ListBranchesSchema.shape,
+    },
+    async (input) => {
+      const { owner, repo } = resolve(input);
+      const branches = await client.listBranches({ ...input, owner, repo });
+      return {
+        content: [{ type: "text", text: JSON.stringify(branches, null, 2) }],
+      };
+    },
+  );
+
+  server.registerTool(
+    "list_pull_reviews",
+    {
+      description:
+        "List the reviews submitted on one pull request by its `index`. Paginated (page 1-based, limit <= 100). Each review has `id`, `user`, `state` (APPROVED, REQUEST_CHANGES, COMMENT), `body` (the summary text), and `official`. Use to see who approved or requested changes before merging. On GitLab this is an approximation: APPROVED entries come from the approvals API (their `id` is the approver's user ID) and review comments appear as COMMENT entries built from the merge request's notes — system notes are excluded.",
+      inputSchema: ListPullReviewsSchema.shape,
+    },
+    async (input) => {
+      const { owner, repo } = resolve(input);
+      const reviews = await client.listPullReviews({ ...input, owner, repo });
+      return {
+        content: [{ type: "text", text: JSON.stringify(reviews, null, 2) }],
+      };
+    },
+  );
+
+  server.registerTool(
+    "get_branch",
+    {
+      description:
+        "Fetch one branch by `branch` name — slashes are fine (e.g. 'feature/login-flow'), names are URL-encoded for you. Returns the name, the head `commit` (sha in `commit.id`), and protection info. 404 when the branch does not exist.",
+      inputSchema: GetBranchSchema.shape,
+    },
+    async (input) => {
+      const { owner, repo } = resolve(input);
+      const branch = await client.getBranch(owner, repo, input.branch);
+      return {
+        content: [{ type: "text", text: JSON.stringify(branch, null, 2) }],
+      };
+    },
+  );
+
+  server.registerTool(
+    "get_pull_review",
+    {
+      description:
+        "Fetch one review on a pull request by `index` + review `id` (the id comes from list_pull_reviews). Returns the review with its `state`, summary `body`, reviewer, and official flag. On GitLab the id addresses a merge-request NOTE (comment reviews only — approvals have no review object), so fetching an approval-derived id (a user ID) returns 404.",
+      inputSchema: GetPullReviewSchema.shape,
+    },
+    async (input) => {
+      const { owner, repo } = resolve(input);
+      const review = await client.getPullReview(owner, repo, input.index, input.id);
+      return {
+        content: [{ type: "text", text: JSON.stringify(review, null, 2) }],
+      };
+    },
+  );
+
+  server.registerTool(
+    "create_branch",
+    {
+      description:
+        "Create a new branch. `new_branch_name` is required; `old_branch_name` selects the source branch (must be an existing branch — tags and commit SHAs are rejected; defaults to the repository's default branch when omitted). The server rejects a duplicate name with 409 — call list_branches or get_branch first to pick a free name.",
+      inputSchema: CreateBranchSchema.shape,
+    },
+    async (input) => {
+      const { owner, repo } = resolve(input);
+      const branch = await client.createBranch({ ...input, owner, repo });
+      return {
+        content: [{ type: "text", text: JSON.stringify(branch, null, 2) }],
+      };
+    },
+  );
+
+  server.registerTool(
+    "delete_branch",
+    {
+      description:
+        "Delete a branch by `branch` name (slashes are fine). IRREVERSIBLE unless the branch is merged — confirm the name with the user before deleting. The default branch and protected branches are rejected by the server (403/400).",
+      inputSchema: DeleteBranchSchema.shape,
+    },
+    async (input) => {
+      const { owner, repo } = resolve(input);
+      await client.deleteBranch(owner, repo, input.branch);
+      return {
+        content: [{ type: "text", text: `Branch '${input.branch}' deleted from ${owner}/${repo}.` }],
+      };
+    },
+  );
+
+  server.registerTool(
+    "compare_commits",
+    {
+      description:
+        "Compare two branches or commits: returns `total_commits` and the commits `head` is ahead of `base` (direction is base...head, like git log base..head). `base` and `head` accept branch names (slashes are fine) or commit SHAs. Useful to review what merging head into base would bring. On GitLab the response keeps GitLab's native field names (no `total_commits`).",
+      inputSchema: CompareCommitsSchema.shape,
+    },
+    async (input) => {
+      const { owner, repo } = resolve(input);
+      const compare = await client.compareCommits({ ...input, owner, repo });
+      return {
+        content: [{ type: "text", text: JSON.stringify(compare, null, 2) }],
+      };
+    },
+  );
+
+  server.registerTool(
+    "create_pull_review",
+    {
+      description:
+        "Submit a review on a pull request by its `index`. `event` picks the verdict: 'APPROVE' (approval — sent to Gitea as its wire value 'APPROVED', so returned reviews show state 'APPROVED'), 'REQUEST_CHANGES' (blocking change request), or 'COMMENT' (feedback without a verdict). `body` is the review summary (Markdown). `comments` anchors line comments inside the diff: each entry needs `path` — the exact filename from list_pull_files — plus a line number that exists IN THE DIFF (a line the PR adds or removes; outside-diff lines fail), and optional `side: 'old'` to anchor removed lines instead of new ones (default 'new'). On GitLab: APPROVE calls the approve API, REQUEST_CHANGES posts the body as a note then unapproves, COMMENT posts a plain note, and line comments become discussions pinned via the MR's diff refs; a body-less COMMENT with no line comments fails. Confirm the event and index with the user — approvals are visible to everyone.",
+      inputSchema: CreatePullReviewSchema.shape,
+    },
+    async (input) => {
+      const { owner, repo } = resolve(input);
+      const review = await client.createPullReview({ ...input, owner, repo });
+      return {
+        content: [{ type: "text", text: JSON.stringify(review, null, 2) }],
+      };
+    },
+  );
+
+  server.registerTool(
+    "update_pull_review",
+    {
+      description:
+        "Update the summary body of an already-submitted review by `index` + review `id` (from list_pull_reviews). Returns the updated review. Editing does not change the verdict, the reviewer, or the official flag — submit a fresh review with create_pull_review to change those. Requires Gitea 29.0.0+ (older servers reject the endpoint; the gate answers with guidance instead of a 404). On GitLab the id addresses a merge-request NOTE (comment reviews only — approval-derived ids usually return 404).",
+      inputSchema: UpdatePullReviewSchema.shape,
+    },
+    withVersionGate("update_pull_review", async (input: z.infer<typeof UpdatePullReviewSchema>) => {
+      const { owner, repo } = resolve(input);
+      const review = await client.updatePullReview({ ...input, owner, repo });
+      return {
+        content: [{ type: "text", text: JSON.stringify(review, null, 2) }],
+      };
+    }),
+  );
+
+  server.registerTool(
+    "resolve_review_comment",
+    {
+      description:
+        "Resolve or un-resolve a pull request review comment thread by comment `id`. `resolved: true` marks the thread resolved (concluded — the concern it raised is addressed), `resolved: false` reopens it. Requires Gitea 1.26.0+ (older servers have no resolve endpoint; the gate answers with guidance instead of a 404). On GitLab the comment id addresses a merge-request note and the wrapping discussion is resolved; threads that GitLab does not consider resolvable are rejected by the server.",
+      inputSchema: ResolveReviewCommentSchema.shape,
+    },
+    withVersionGate(
+      "resolve_review_comment",
+      async (input: z.infer<typeof ResolveReviewCommentSchema>) => {
+        const { owner, repo } = resolve(input);
+        await client.resolveReviewComment({ ...input, owner, repo });
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Comment #${input.id} ${input.resolved ? "resolved" : "un-resolved"}.`,
+            },
+          ],
+        };
+      },
+    ),
+  );
+
+  server.registerTool(
+    "reply_review_comment",
+    {
+      description:
+        "Reply inside a pull request review comment thread by comment `id`. `body` is the reply text (Markdown); the reply stays anchored to the original diff line. Use to answer review feedback without opening a new thread. Requires Gitea 1.27.0+ (older servers have no reply endpoint; the gate answers with guidance instead of a 404). On GitLab the comment id addresses a merge-request note and the reply is posted into the wrapping discussion.",
+      inputSchema: ReplyReviewCommentSchema.shape,
+    },
+    withVersionGate(
+      "reply_review_comment",
+      async (input: z.infer<typeof ReplyReviewCommentSchema>) => {
+        const { owner, repo } = resolve(input);
+        const comment = await client.replyReviewComment({ ...input, owner, repo });
+        return {
+          content: [{ type: "text", text: JSON.stringify(comment, null, 2) }],
+        };
+      },
+    ),
+  );
+
+  server.registerTool(
+    "list_pull_review_comments",
+    {
+      description:
+        "List all review (line) comments of one pull request by its `index`, with their comment `id`s — the id-discovery entry for resolve_review_comment and reply_review_comment, which address threads by `id` and have no other id listing. Paginated (page 1-based, limit <= 100): on Gitea `page` is an exact page; on GitLab `page` is the start page and everything from there through the first short page is collected, so paging from 1 returns the full set. Each comment carries `id`, `body`, `path`, `line`/`side` (the diff anchor), `pull_request_review_id`, `in_reply_to_id` (set on replies), and `resolver` (set once the thread is resolved — use resolve_review_comment to flip it). Requires Gitea 29.0.0+ (the PR-wide list endpoint is new there; the gate answers with guidance instead of a 404). On GitLab the comments are the merge request's discussion notes (flattened; system notes excluded — resolution state is not part of the payload).",
+      inputSchema: ListPullReviewCommentsSchema.shape,
+    },
+    withVersionGate(
+      "list_pull_review_comments",
+      async (input: z.infer<typeof ListPullReviewCommentsSchema>) => {
+        const { owner, repo } = resolve(input);
+        const comments = await client.listPullReviewComments({ ...input, owner, repo });
+        return {
+          content: [{ type: "text", text: JSON.stringify(comments, null, 2) }],
+        };
+      },
+    ),
   );
 
   // ── Actions ──
@@ -1246,6 +1616,57 @@ export async function createServer(
     },
   );
 
+  server.registerTool(
+    "list_workflow_jobs",
+    {
+      description:
+        "List the jobs of ONE Actions workflow run by `runId` (the run ID from list_action_runs). Paginated: page is 1-based, limit <= 100. Each job carries `id` (feed it into get_workflow_job_logs), `name`, `status`/`conclusion`, `started_at`/`completed_at`, `runner_name`, and per-`steps` states — the per-job breakdown run-level get_action_run does not show. Requires Gitea 1.25.0+ (older servers return a version-gate message — use get_action_run for run-level status only).",
+      inputSchema: ListWorkflowJobsSchema.shape,
+    },
+    withVersionGate("list_workflow_jobs", async (input) => {
+      const { owner, repo } = resolve(input);
+      const jobs = await client.listWorkflowJobs({ ...input, owner, repo });
+      return {
+        content: [{ type: "text", text: JSON.stringify(jobs, null, 2) }],
+      };
+    }),
+  );
+
+  server.registerTool(
+    "get_workflow_job_logs",
+    {
+      description:
+        "Fetch one Actions job's raw log text by `jobId` (the job ID from list_workflow_jobs — NOT the run ID). Returns the log as PLAIN TEXT (not JSON). Requires Gitea 1.24.0+ (older servers return a version-gate message — open the run's `html_url` from get_action_run to read logs in the web UI).",
+      inputSchema: GetWorkflowJobLogsSchema.shape,
+    },
+    withVersionGate("get_workflow_job_logs", async (input) => {
+      const { owner, repo } = resolve(input);
+      const logs = await client.getWorkflowJobLogs(owner, repo, input.jobId);
+      return {
+        // A job with no output yet answers 200 with an EMPTY body (the client
+        // resolves undefined) — an absent `text` field would be an invalid
+        // TextContent, so serialize the empty string instead.
+        content: [{ type: "text", text: logs ?? "" }],
+      };
+    }),
+  );
+
+  server.registerTool(
+    "delete_workflow_run",
+    {
+      description:
+        "PERMANENTLY delete one Actions workflow run by `runId` — the run, its jobs, and its logs are all removed. IRREVERSIBLE (unlike cancel, a deleted run cannot even be rerun). Confirm the runId with the user first; prefer cancel_action_run for an ACTIVE run you merely want to stop. Requires Gitea 1.25.0+ (older servers return a version-gate message; completed runs simply cannot be removed there).",
+      inputSchema: DeleteWorkflowRunSchema.shape,
+    },
+    withVersionGate("delete_workflow_run", async (input) => {
+      const { owner, repo } = resolve(input);
+      await client.deleteWorkflowRun(owner, repo, input.runId);
+      return {
+        content: [{ type: "text", text: `Action run #${input.runId} deleted.` }],
+      };
+    }),
+  );
+
   // ── Releases ──
 
   server.registerTool(
@@ -1284,7 +1705,7 @@ export async function createServer(
     "get_release_by_tag",
     {
       description:
-        "Fetch one release by its `tag` name (e.g. 'v1.2.0'). Useful when you only know the Git tag, not the numeric release `id`. Returns the same release shape as get_release; the response includes the `id` needed for update_release/delete_release.",
+        "Fetch one release by its `tag` name (e.g. 'v1.2.0'). Useful when you only know the Git tag, not the numeric release `id`. Returns the same release shape as get_release; the response includes the `id` needed for update_release/delete_release. NOTE: tag lookup is CASE-SENSITIVE on Gitea 29.0+ (earlier versions matched case-insensitively) — use the tag's exact spelling, confirmed via list_releases.",
       inputSchema: GetReleaseByTagSchema.shape,
     },
     async (input) => {
@@ -1358,6 +1779,27 @@ export async function createServer(
       const updated = await client.updateRepo({ ...input, owner, repo });
       return {
         content: [{ type: "text", text: JSON.stringify(updated, null, 2) }],
+      };
+    },
+  );
+
+  server.registerTool(
+    "fork_repository",
+    {
+      description:
+        "Fork a repository into the authenticated user's namespace (or into `organization` when given), optionally renaming the fork with `name`. IDEMPOTENT: when the fork already exists, the existing fork is returned instead of an API conflict error. Returns the forked repo JSON — owner/name plus the clone URLs (`clone_url` HTTPS and `ssh_url` on Gitea; `http_url_to_repo`/`ssh_url_to_repo` on GitLab, whose `name` renames only the display name, not the URL path).",
+      inputSchema: ForkRepositorySchema.shape,
+    },
+    async (input) => {
+      const { owner, repo } = resolve(input);
+      const fork = await client.forkRepository({
+        owner,
+        repo,
+        name: input.name,
+        organization: input.organization,
+      });
+      return {
+        content: [{ type: "text", text: JSON.stringify(fork, null, 2) }],
       };
     },
   );
@@ -1460,38 +1902,145 @@ export async function createServer(
     },
   );
 
-  // ── Projects (placeholder — always empty / not-found) ──
+  // ── Projects ──
 
   server.registerTool(
     "list_projects",
     {
       description:
-        "List repository project boards (kanban). PLACEHOLDER: always returns an empty list because Gitea does not yet ship a REST API for project boards (go-gitea/gitea#36824). No HTTP request is made. The contract is stable so planning workflows can ask about projects without breaking; wiring the real endpoint will be a transparent change once the upstream API lands.",
+        "List a repository's project boards (kanban). Filter by `state` (open/closed/all); paginated (page/limit). Requires Gitea >= 28.0.0 — older servers get a version-gate error; check `serverVersion` with gitea_status first. Example: list_projects({ state: 'open' })",
       inputSchema: ListProjectsSchema.shape,
     },
-    async (input) => {
+    withVersionGate("list_projects", async (input) => {
       const { owner, repo } = resolve(input);
-      const projects = await client.listProjects({ owner, repo });
+      const projects = await client.listProjects({ ...input, owner, repo });
       return {
         content: [{ type: "text", text: JSON.stringify(projects, null, 2) }],
       };
-    },
+    }),
   );
 
   server.registerTool(
     "get_project",
     {
       description:
-        "Fetch one repository project board (kanban) by `id`. PLACEHOLDER: always reports not-found (HTTP 404 semantics) because Gitea does not yet ship a REST API for project boards (go-gitea/gitea#36824). No HTTP request is made. The contract is stable so workflows can attempt to look up a project without breaking; the real endpoint will be wired transparently once the upstream API lands.",
+        "Fetch one repository project board (kanban) by `id` (from list_projects), including its issue counts and template type. Requires Gitea >= 28.0.0 — older servers get a version-gate error; check `serverVersion` with gitea_status first.",
       inputSchema: GetProjectSchema.shape,
     },
-    async (input) => {
+    withVersionGate("get_project", async (input) => {
       const { owner, repo } = resolve(input);
       const project = await client.getProject({ owner, repo, id: input.id });
       return {
         content: [{ type: "text", text: JSON.stringify(project, null, 2) }],
       };
+    }),
+  );
+
+  // ── Repository contents & code search ──
+
+  server.registerTool(
+    "get_file_contents",
+    {
+      description:
+        "Read a file, directory listing, symlink, or submodule entry from a repository at `ref` (defaults to the default branch). Files return `content` as PLAIN TEXT (base64 decoded); a directory path returns the metadata-only entry list — use it to explore a repo before reading files. Available on every supported Gitea version. Example: get_file_contents({ filepath: 'src/index.ts' })",
+      inputSchema: GetFileContentsSchema.shape,
     },
+    async (input) => {
+      const { owner, repo } = resolve(input);
+      const contents = await client.getFileContents({ ...input, owner, repo });
+      return {
+        content: [{ type: "text", text: JSON.stringify(contents, null, 2) }],
+      };
+    },
+  );
+
+  server.registerTool(
+    "search_code",
+    {
+      description:
+        "Search ONE repository's code: `q` — all terms must occur in a file, supports \"exact phrases\", /regexp/, and path:DIR (no language/repo qualifiers). Search the default branch or `ref`. Requires Gitea >= 29.0.0 — older servers get a version-gate error; check `serverVersion` with gitea_status first. Example: search_code({ q: 'registerTool' })",
+      inputSchema: SearchCodeSchema.shape,
+    },
+    withVersionGate("search_code", async (input) => {
+      const { owner, repo } = resolve(input);
+      const results = await client.searchCode({ ...input, owner, repo });
+      return {
+        content: [{ type: "text", text: JSON.stringify(results, null, 2) }],
+      };
+    }),
+  );
+
+  // ── Commit maintenance (cherry-pick / revert / merge queue) ──
+  // Server-side API operations — no local git involved.
+
+  server.registerTool(
+    "cherry_pick_commit",
+    {
+      description:
+        "Cherry-pick a commit by `sha` onto `branch` (defaults to the default branch) — a SERVER-SIDE API operation, no local git. Optionally commit to a new branch (`new_branch`), override `message`, `dry_run` to test applicability first, or `force_push` an existing target branch. Requires Gitea >= 29.0.0. Confirm with the user before writing to a branch others build on.",
+      inputSchema: CherryPickCommitSchema.shape,
+    },
+    withVersionGate("cherry_pick_commit", async (input) => {
+      const { owner, repo } = resolve(input);
+      const result = await client.cherryPickCommit({ ...input, owner, repo });
+      // Gitea answers a passing dry run with 204 No Content → undefined result;
+      // JSON.stringify(undefined) would produce an invalid MCP result, so the
+      // empty body becomes an explicit confirmation (void-tool pattern).
+      if (result === undefined) {
+        return {
+          content: [{
+            type: "text",
+            text: `Dry run OK: commit ${input.sha} applies to ${input.branch ?? "the default branch"}; nothing was committed.`,
+          }],
+        };
+      }
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+      };
+    }),
+  );
+
+  server.registerTool(
+    "revert_commit",
+    {
+      description:
+        "Revert a commit by `sha` on `branch` (defaults to the default branch) — the server-side inverse of cherry_pick_commit, same options (`new_branch`, `message`, `dry_run`, `force_push`, `signoff`). A SERVER-SIDE API operation, no local git. Requires Gitea >= 29.0.0. Confirm with the user before reverting — the revert is a new commit pushed to the branch.",
+      inputSchema: RevertCommitSchema.shape,
+    },
+    withVersionGate("revert_commit", async (input) => {
+      const { owner, repo } = resolve(input);
+      const result = await client.revertCommit({ ...input, owner, repo });
+      // Gitea answers a passing dry run with 204 No Content → undefined result;
+      // JSON.stringify(undefined) would produce an invalid MCP result, so the
+      // empty body becomes an explicit confirmation (void-tool pattern).
+      if (result === undefined) {
+        return {
+          content: [{
+            type: "text",
+            text: `Dry run OK: commit ${input.sha} reverts cleanly on ${input.branch ?? "the default branch"}; nothing was committed.`,
+          }],
+        };
+      }
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+      };
+    }),
+  );
+
+  server.registerTool(
+    "list_merge_queue",
+    {
+      description:
+        "Get the merge queue entry of a pull request (`index` = PR number): queue `position`, `state` (queued / awaiting_checks / mergeable / unmergeable), `base_branch`, `enqueued_at`, and the queue commit testing it. Requires Gitea >= 29.0.0. A 404 means the PR currently has NO queue entry — not enqueued, merge queues disabled on the repo, or the PR does not exist; the API does not distinguish the three. Read-only — queue updates happen through the PR tools.",
+      inputSchema: ListMergeQueueSchema.shape,
+    },
+    withVersionGate("list_merge_queue", async (input) => {
+      const { owner, repo } = resolve(input);
+      const entry = await client.listMergeQueue({ owner, repo, index: input.index });
+      return {
+        content: [{ type: "text", text: JSON.stringify(entry, null, 2) }],
+      };
+    }),
   );
 
   // ── Helpers ──
@@ -1500,21 +2049,46 @@ export async function createServer(
     "resolve_repo",
     {
       description:
-        "Detect baseUrl/owner/repo from a git repository's remotes (SSH or HTTPS). Reads `upstream` first, then `origin`, then any other remote; all discovered remotes are returned, with userinfo stripped from every echoed URL so a credentialed remote never leaks its secret. `path` defaults to the current directory. Call ONCE at the start of a session to establish owner/repo for later calls instead of guessing. Errors if no parseable remote is found.",
+        "Detect baseUrl/owner/repo from a git repository's remotes (SSH or HTTPS). Reads `upstream` first, then `origin`, then any other remote; all discovered remotes are returned, with userinfo stripped from every echoed URL so a credentialed remote never leaks its secret. `path` defaults to the current directory; when given, it must be an existing directory containing a `.git` entry (a normal checkout or a linked worktree) — a missing, non-directory, or non-git path fails with a hint instead of a raw fs error. Call ONCE at the start of a session to establish owner/repo for later calls instead of guessing. Errors if no parseable remote is found.",
       inputSchema: ResolveRepoSchema.shape,
     },
     async (input) => {
-      const dir = input.path || process.cwd();
+      // An explicit `path` is validated and canonicalized (realpath, existing
+      // directory, contains .git) before it reaches the config resolver; the
+      // default keeps the historical process.cwd() flow, where a missing
+      // config is handled by the friendly error below.
+      const dir = input.path
+        ? await resolveGitRepositoryDir(input.path)
+        : process.cwd();
       const gitConfigPath = await resolveGitConfigPath(dir);
-      const content = await readFile(gitConfigPath, "utf-8");
+      let content: string;
+      try {
+        content = await readFile(gitConfigPath, "utf-8");
+      } catch (err) {
+        // The resolved path is host-derived (cwd, worktree pointers), and Node
+        // embeds it in every fs error message — a raw error here would hand the
+        // MCP client the full local path (the leak an unreadable worktree
+        // pointer produces, e.g. a `D:/...` gitdir read under POSIX). Branch on
+        // err.code only; the thrown message never contains the path. ENOENT
+        // (no config) and ENOTDIR (a `.git` file component blocks the
+        // conventional path — what Linux actually reports here) both mean
+        // "no readable config in this directory"; anything else is a genuine
+        // read failure.
+        const code = (err as NodeJS.ErrnoException).code;
+        throw new Error(
+          code === "ENOENT" || code === "ENOTDIR"
+            ? "No readable git config found: pass the repository path, or run resolve_repo from inside a git repository."
+            : "The git config for this directory is unreadable, so its remotes cannot be resolved.",
+        );
+      }
       const parsed = parseRemotes(content);
       if (parsed.length === 0) {
         throw new Error(`No parseable git remotes found in ${gitConfigPath}`);
       }
-      const selected = selectRemote(parsed);
-      if (!selected) {
-        throw new Error(`No parseable git remote found in ${gitConfigPath}`);
-      }
+      // parseRemotes yields only successfully parsed remotes and the empty
+      // case threw above, so selectRemote's null return (its empty-input
+      // case) is impossible here.
+      const selected = selectRemote(parsed)!;
       const remotes: Record<string, { baseUrl: string; owner: string; repo: string; url: string }> = {};
       for (const r of parsed) {
         // Redaction: a remote URL may embed `user:token@` credentials — echo
@@ -1597,6 +2171,10 @@ export async function createServer(
           : undefined;
       const discovered = await discover({
         baseUrl: targetBaseUrl,
+        // Host-agnostic sources (env token, bare config token) follow the
+        // startup host: re-discovery for a foreign host drops them, so a
+        // base_url switch can never send them to another instance.
+        boundBaseUrl: session.boundBaseUrl,
         username: input.username ?? session.username,
         repoPath,
       });
@@ -1654,7 +2232,7 @@ export async function createServer(
       "configure_gitlab",
       {
         description:
-          "Configure the GitLab connection at runtime (session-scoped, never persisted). Accepts base_url, owner, repo, and/or username — at least one is required. Providing base_url or username triggers credential re-discovery from the existing four sources (GITLAB_REPO_URL repo URL, git config [gitlab] token, GITLAB_TOKEN env, git credential helpers). Tokens never pass through this tool; they are always read from the local credential sources. username strictly narrows the git credential lookup to that identity (no fallback to other identities). Use this when the server started unconfigured or when you need to switch instances/identities mid-session.",
+          "Configure the GitLab connection at runtime (session-scoped, never persisted). Accepts base_url, owner, repo, and/or username — at least one is required. Providing base_url or username triggers credential re-discovery from the local sources (GITLAB_REPO_URL repo URL, git config [gitlab] token, GITLAB_TOKEN env, git credential helpers). Tokens never pass through this tool; they are always read from the local credential sources. Host-agnostic credentials — GITLAB_TOKEN and a bare [gitlab] token config section — apply only to the host the server was bound to at startup (GITLAB_BASE_URL / GITLAB_REPO_URL / first git remote): switching base_url to a different host keeps only host-scoped credentials (a URL-scoped [gitlab \"<url>\"] token, GITLAB_REPO_URL, git credential helpers), and switching back restores them. username strictly narrows the git credential lookup to that identity (no fallback to other identities). Use this when the server started unconfigured or when you need to switch instances/identities mid-session.",
         inputSchema: ConfigureGitlabSchema.shape,
       },
       (input) => configureConnection(input, discoverGitLabCredentialsForHost, "configure_gitlab"),
@@ -1676,7 +2254,7 @@ export async function createServer(
       "configure_gitea",
       {
         description:
-          "Configure the Gitea connection at runtime (session-scoped, never persisted). Accepts base_url, owner, repo, and/or username — at least one is required. Providing base_url or username triggers credential re-discovery from the existing four sources (GITEA_REPO_URL repo URL, git config [gitea] token, GITEA_TOKEN env, git credential helpers). Tokens never pass through this tool; they are always read from the local credential sources. username strictly narrows the git credential lookup to that identity (no fallback to other identities). Use this when the server started unconfigured or when you need to switch instances/identities mid-session.",
+          "Configure the Gitea connection at runtime (session-scoped, never persisted). Accepts base_url, owner, repo, and/or username — at least one is required. Providing base_url or username triggers credential re-discovery from the local sources (GITEA_REPO_URL repo URL, git config [gitea] token, GITEA_TOKEN env, git credential helpers). Tokens never pass through this tool; they are always read from the local credential sources. Host-agnostic credentials — GITEA_TOKEN and a bare [gitea] token config section — apply only to the host the server was bound to at startup (GITEA_BASE_URL / GITEA_REPO_URL / first git remote): switching base_url to a different host keeps only host-scoped credentials (a URL-scoped [gitea \"<url>\"] token, GITEA_REPO_URL, git credential helpers), and switching back restores them. username strictly narrows the git credential lookup to that identity (no fallback to other identities). Use this when the server started unconfigured or when you need to switch instances/identities mid-session.",
         inputSchema: ConfigureGiteaSchema.shape,
       },
       (input) => configureConnection(input, discoverCredentialsForHost, "configure_gitea"),
@@ -1686,11 +2264,14 @@ export async function createServer(
       "gitea_status",
       {
         description:
-          "Report the resolved connection and credential state: whether the server is configured, the current baseUrl, every discovered credential candidate (source, schemes, status, masked username, secretPresent boolean), whether the git binary could be used for credential discovery (gitAvailable — false means only GITEA_REPO_URL / GITEA_TOKEN env or anonymous mode remain: install git or set GITEA_REPO_URL / GITEA_TOKEN), and the session-scoped target (owner, repo, username). Secrets are NEVER returned. Use this when a tool returns 401/403 or NotConfiguredError to diagnose the connection state. Takes no input.",
+          "Report the resolved connection and credential state: whether the server is configured, the current baseUrl, every discovered credential candidate (source, schemes, status, masked username, secretPresent boolean), whether the git binary could be used for credential discovery (gitAvailable — false means only GITEA_REPO_URL / GITEA_TOKEN env or anonymous mode remain: install git or set GITEA_REPO_URL / GITEA_TOKEN), and the session-scoped target (owner, repo, username). Also reports `serverVersion` — the version string the connected Gitea instance returned from GET /api/v1/version (null when unknown or unreachable). Some tools require a minimum Gitea version: check serverVersion here before assuming a capability exists, and re-run this after configure_gitea switches instances. Secrets are NEVER returned. Use this when a tool returns 401/403, NotConfiguredError, or a version-gate message to diagnose the connection state. Takes no input.",
         inputSchema: GiteaStatusSchema.shape,
       },
       async () => ({
-        content: [{ type: "text" as const, text: JSON.stringify(statusPayload(), null, 2) }],
+        content: [{
+          type: "text" as const,
+          text: JSON.stringify({ ...statusPayload(), serverVersion: await getServerVersion() }, null, 2),
+        }],
       }),
     );
   }
@@ -2008,7 +2589,11 @@ export async function createServer(
     // Entries are trimmed again here so direct programmatic callers get the
     // same tolerance the CLI parser applies to the raw env value.
     const entries = toolAllowlist.map((name) => name.trim());
-    const unknown = entries.filter((name) => !(name in registeredTools));
+    // Object.hasOwn, not `in`: _registeredTools is a plain object, so `in`
+    // also matches prototype-chain keys — an allowlist entry like
+    // `constructor` or `toString` would pass validation as if it named a
+    // registered tool and then silently disable every registered tool.
+    const unknown = entries.filter((name) => !Object.hasOwn(registeredTools, name));
     if (unknown.length > 0) {
       throw new Error(
         `Invalid MCP_TOOL_ALLOWLIST entry '${unknown[0]}': not a tool on the ${platform} platform.`,

@@ -46,48 +46,75 @@ import {
   summarizeCandidates,
 } from "./credentials.js";
 import type {
+  ActionWorkflowJob,
+  ActionWorkflowJobsResponse,
   ActionWorkflowRun,
   ActionWorkflowRunsResponse,
   Attachment,
+  Branch,
   CheckIssueBlockedParams,
+  CherryPickCommitParams,
+  CodeSearchResults,
   Comment,
+  CommitWriteResult,
+  Compare,
+  CompareCommitsParams,
+  ContentsEntry,
+  CreateBranchParams,
   CreateIssueParams,
   CreateLabelParams,
   CreateMilestoneParams,
   CreatePullRequestParams,
+  CreatePullReviewParams,
   CreateReleaseParams,
   CreateWikiPageParams,
+  ForkRepoParams,
+  GetFileContentsParams,
   GetProjectParams,
   Issue,
   IssueBlockedResult,
   IssueDependencyTargetParams,
   Label,
   ListActionRunsParams,
+  ListBranchesParams,
   ListIssueDependenciesParams,
   ListIssuesParams,
+  ListMergeQueueParams,
   ListPullRequestsParams,
+  ListPullReviewsParams,
+  ListPullReviewCommentsParams,
   ListProjectsParams,
   ListReleasesParams,
   ListTopicsParams,
   ListWikiPagesParams,
+  ListWorkflowJobsParams,
   MergePullRequestParams,
+  MergeQueueEntry,
   Milestone,
   Project,
   PullCommit,
   PullFile,
   PullRequest,
+  PullReview,
+  PullReviewComment,
   Release,
   ReplaceTopicsParams,
+  RevertCommitParams,
   Repo,
+  ResolveReviewCommentParams,
+  ReplyReviewCommentParams,
+  SearchCodeParams,
   SearchIssuesParams,
   TopicList,
   UpdateIssueParams,
   UpdateLabelParams,
   UpdateMilestoneParams,
   UpdatePullRequestParams,
+  UpdatePullReviewParams,
   UpdateReleaseParams,
   UpdateRepoParams,
   UpdateWikiPageParams,
+  User,
   WikiPage,
   WikiPageMeta,
   WikiRevisionList,
@@ -174,10 +201,143 @@ interface GitLabIssueLink {
 }
 
 /**
+ * GitLab merge-request approvals payload (subset) — returned by
+ * GET/POST `.../merge_requests/:iid/approvals` and POST `.../approve`.
+ * Each `approved_by` entry carries the approver's user record.
+ */
+interface GitLabApprovals {
+  approved?: boolean;
+  approvals_required?: number;
+  approvals_left?: number;
+  approved_by?: { user: User }[];
+}
+
+/** GitLab merge-request note (subset). `system: true` notes are GitLab's audit trail, not user reviews. */
+interface GitLabMrNote {
+  id: number;
+  body: string;
+  author: User;
+  system?: boolean;
+  /** Diff-anchored notes carry the file path; plain notes have none. */
+  path?: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+/** GitLab merge-request `diff_refs` — the three SHAs a line-comment position requires. */
+interface GitLabDiffRefs {
+  base_sha: string;
+  start_sha: string;
+  head_sha: string;
+}
+
+/** GitLab discussion record (subset) — the wrapper around MR line comments. */
+interface GitLabDiscussion {
+  id?: string | number;
+  notes?: GitLabMrNote[];
+}
+
+/** GitLab repository file record — `GET /projects/:id/repository/files/:file_path`. */
+interface GitLabFileContents {
+  file_name?: string;
+  file_path?: string;
+  size?: number;
+  encoding?: string;
+  content?: string;
+  content_sha256?: string;
+  ref?: string;
+  blob_id?: string;
+  commit_id?: string;
+  last_commit_id?: string;
+}
+
+/** GitLab `scope=blobs` search hit — `GET /projects/:id/search`. */
+interface GitLabBlobSearchHit {
+  basename?: string;
+  data?: string;
+  path?: string;
+  filename?: string;
+  id?: string;
+  ref?: string;
+  startline?: number;
+  project_id?: number;
+}
+
+/** GitLab commit record (subset) — response of the cherry-pick/revert endpoints. */
+interface GitLabCommit {
+  id?: string;
+  web_url?: string;
+  title?: string;
+  message?: string;
+  author_name?: string;
+  author_email?: string;
+  authored_date?: string;
+  committer_name?: string;
+  committer_email?: string;
+  committed_date?: string;
+}
+
+/**
  * Upper bound for the client-side pagination loop in `checkIssueBlocked` —
  * the loop MUST terminate even if the server keeps returning full pages.
  */
 const MAX_LINK_PAGES = 100;
+
+/** Upper bound for a successful response body: 10 MiB (audit F5). */
+const MAX_SUCCESS_BODY_BYTES = 10 * 1024 * 1024;
+/** Upper bound for the error body carried in a `GitLabApiError` message: 64 KiB (audit F5). */
+const MAX_ERROR_BODY_BYTES = 64 * 1024;
+/** Fixed placeholder replacing an oversized error body (the HTTP status stays in the message). */
+const ERROR_BODY_OVERFLOW_PLACEHOLDER = "(error body omitted: over the 64 KiB error-body cap)";
+
+/**
+ * Read a response body as text under a byte cap (audit F5): a hostile server
+ * can stream an arbitrarily large body, and an unbounded `response.text()`
+ * would materialize it in memory — and, for error bodies, echo it verbatim
+ * to the MCP client through the thrown `GitLabApiError`. Real responses are
+ * read incrementally and abandoned as soon as the cap would be exceeded;
+ * request mocks that only implement `text()` are capped after the read. On
+ * overflow the caller picks the behavior: success bodies throw the fixed
+ * overflow error; error bodies degrade to the fixed placeholder so the HTTP
+ * status stays informative.
+ */
+async function readBodyText(
+  response: Pick<Response, "body" | "text">,
+  maxBytes: number,
+  overflowBehavior: "throw" | "placeholder",
+  overflowMessage: string,
+): Promise<string> {
+  const reader = response.body?.getReader?.();
+  if (!reader) {
+    const text = await response.text();
+    if (Buffer.byteLength(text) > maxBytes) {
+      if (overflowBehavior === "throw") throw new Error(overflowMessage);
+      return overflowMessage;
+    }
+    return text;
+  }
+  const decoder = new TextDecoder();
+  let received = 0;
+  let text = "";
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (received + value.byteLength > maxBytes) {
+      // Release the connection — never pull the remaining oversized body.
+      try {
+        await reader.cancel();
+      } catch {
+        // Best-effort cleanup while discarding an oversized body.
+      }
+      if (overflowBehavior === "throw") throw new Error(overflowMessage);
+      return overflowMessage;
+    }
+    received += value.byteLength;
+    text += decoder.decode(value, { stream: true });
+  }
+  text += decoder.decode();
+  return text;
+}
 
 export class GitLabClient {
   private baseUrl: string | null;
@@ -243,12 +403,26 @@ export class GitLabClient {
   // ── Request core ──
 
   private static normalizeBaseUrl(raw: string): string {
-    // Strip trailing slashes without a trailing-repeat regex — `/\/+$/` is
-    // polynomial on slash-heavy input (js/polynomial-redos), and baseUrl is
-    // MCP-client-controlled via the configure tool.
-    let end = raw.length;
-    while (end > 0 && raw[end - 1] === "/") end -= 1;
-    return raw.slice(0, end);
+    // Parse-and-rebuild, mirroring GiteaClient.normalizeBaseUrl (audit F3):
+    // an http/https allowlist plus a rebuild from protocol//host/path strips
+    // any `user:password@` userinfo, so a credentialed value pasted into
+    // GITLAB_BASE_URL can never surface its secret through `gitlab_status` /
+    // `configure_gitlab` output — tokens belong in GITLAB_REPO_URL or the
+    // credential chain. Unlike the Gitea twin, the parse-failure message
+    // never echoes the raw value: an unparseable URL cannot be sanitized,
+    // and it may carry embedded credentials.
+    let parsed: URL;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      throw new Error("Invalid GitLab baseUrl: expected an absolute http(s) URL.");
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error(`GitLab baseUrl must use http or https, got: ${parsed.protocol}`);
+    }
+    let path = parsed.pathname;
+    while (path.length > 1 && path.endsWith("/")) path = path.slice(0, -1);
+    return `${parsed.protocol}//${parsed.host}${path === "/" ? "" : path}`;
   }
 
   private static initCandidates(config: GitLabConfig): CandidateCredential[] {
@@ -275,10 +449,13 @@ export class GitLabClient {
     path: string,
     body: Record<string, unknown> | undefined,
     authHeader: string | null,
+    responseKind: "json" | "text" = "json",
   ): Promise<T> {
     if (this.baseUrl === null) throw new GitLabNotConfiguredError();
     const url = new URL(`${this.baseUrl}/api/v4${path}`).href;
-    const headers: Record<string, string> = { Accept: "application/json" };
+    const headers: Record<string, string> = {
+      Accept: responseKind === "text" ? "text/plain" : "application/json",
+    };
     if (authHeader) headers["Authorization"] = authHeader;
 
     // Unlike GiteaClient there is deliberately NO multipart branch: GitLab
@@ -292,12 +469,17 @@ export class GitLabClient {
     }
 
     const response = await fetch(url, init);
-    return this.parseResponse<T>(response);
+    return this.parseResponse<T>(response, responseKind);
   }
 
-  private async parseResponse<T>(response: Response): Promise<T> {
+  private async parseResponse<T>(response: Response, responseKind: "json" | "text" = "json"): Promise<T> {
     if (!response.ok) {
-      const errorText = await response.text().catch(() => "");
+      const errorText = await readBodyText(
+        response,
+        MAX_ERROR_BODY_BYTES,
+        "placeholder",
+        ERROR_BODY_OVERFLOW_PLACEHOLDER,
+      ).catch(() => "");
       throw new GitLabApiError(response.status, response.statusText, errorText);
     }
 
@@ -305,9 +487,19 @@ export class GitLabClient {
       return undefined as T;
     }
 
-    const text = await response.text();
+    const text = await readBodyText(
+      response,
+      MAX_SUCCESS_BODY_BYTES,
+      "throw",
+      `GitLab API response too large: the body exceeds the ${MAX_SUCCESS_BODY_BYTES} byte cap (status ${response.status}).`,
+    );
     if (!text) {
       return undefined as T;
+    }
+    // Text-mode endpoints (the job trace is a plain log blob, not JSON) hand
+    // the body back verbatim — no JSON.parse, no envelope.
+    if (responseKind === "text") {
+      return text as T;
     }
     return JSON.parse(text) as T;
   }
@@ -323,7 +515,9 @@ export class GitLabClient {
     method: string,
     path: string,
     body?: Record<string, unknown>,
+    options?: { responseKind?: "json" | "text" },
   ): Promise<T> {
+    const responseKind = options?.responseKind ?? "json";
     // The unconfigured guard lives in `doRequest` (single choke point) —
     // `request` immediately delegates into it.
 
@@ -331,11 +525,11 @@ export class GitLabClient {
     if (activeIdx !== null) {
       const active = this.candidates[activeIdx];
       const scheme = active.activeScheme ?? active.schemes[0];
-      return this.doRequest<T>(method, path, body, buildAuthHeader(active, scheme));
+      return this.doRequest<T>(method, path, body, buildAuthHeader(active, scheme), responseKind);
     }
 
     if (this.candidates.length === 0) {
-      return this.doRequest<T>(method, path, body, null);
+      return this.doRequest<T>(method, path, body, null, responseKind);
     }
 
     let lastError: GitLabApiError | null = null;
@@ -352,6 +546,7 @@ export class GitLabClient {
           path,
           body,
           buildAuthHeader(candidate, attempt.scheme),
+          responseKind,
         );
         markAttemptSucceeded(this.candidates, attempt.candidateIndex, attempt.scheme);
         return result;
@@ -566,6 +761,35 @@ export class GitLabClient {
     await this.request("DELETE", `${GitLabClient.p(owner, repo)}/issues/${index}`);
   }
 
+  // ── Issue assignees (bulk add/remove) ──
+
+  /**
+   * Bulk-assign users to an issue. GitLab issue edits take numeric member IDs,
+   * so each username resolves through the project members API first, then the
+   * issue is edited with `add_assignee_ids` (additive — current assignees are
+   * kept). GitLab merge requests carry their own assignees, but the tool
+   * contract addresses the issue `iid` (on Gitea the endpoint covers PRs too;
+   * on GitLab a PR's assignees are edited through update_pull_request).
+   */
+  async addIssueAssignees(owner: string, repo: string, index: number, assignees: string[]): Promise<Issue> {
+    const ids = await Promise.all(assignees.map((u) => this.resolveMemberId(owner, repo, u)));
+    return this.request<Issue>(
+      "PUT",
+      `${GitLabClient.p(owner, repo)}/issues/${index}`,
+      { add_assignee_ids: ids },
+    );
+  }
+
+  /** Bulk-unassign users from an issue via `remove_assignee_ids`. */
+  async removeIssueAssignees(owner: string, repo: string, index: number, assignees: string[]): Promise<Issue> {
+    const ids = await Promise.all(assignees.map((u) => this.resolveMemberId(owner, repo, u)));
+    return this.request<Issue>(
+      "PUT",
+      `${GitLabClient.p(owner, repo)}/issues/${index}`,
+      { remove_assignee_ids: ids },
+    );
+  }
+
   async searchIssues(params: SearchIssuesParams): Promise<Issue[]> {
     if (params.labels !== undefined) {
       throw new GitLabUnsupportedError(
@@ -674,7 +898,7 @@ export class GitLabClient {
     await this.requestTierGated(
       "Issue dependency/block operations",
       "DELETE",
-      `${GitLabClient.p(params.owner, params.repo)}/issues/${params.index}/links/${link.issue_link_id}`,
+      `${GitLabClient.p(params.owner, params.repo)}/issues/${params.index}/links/${encodeURIComponent(String(link.issue_link_id))}`,
     );
     return this.getIssue(params.owner, params.repo, params.index);
   }
@@ -1063,6 +1287,46 @@ export class GitLabClient {
     });
   }
 
+  /**
+   * Fork a project — the mirror of `GiteaClient.forkRepository` (issue #98).
+   * `name` renames the fork (display name only — the project path stays the
+   * source project's path); `organization` maps to `namespace_path`.
+   *
+   * Already-forked handling: GitLab answers 409 Conflict when the user already
+   * forked the project ("Fork cannot be created as it already exists."). The
+   * status is keyed off `GitLabApiError.status` (never a message substring,
+   * AGENTS.md §2.3) and falls back to a GET of the expected fork
+   * (`GET /projects/{namespace}%2F{sourcePath}`), so the tool returns the
+   * existing fork deterministically instead of an opaque API error.
+   */
+  async forkRepository(params: ForkRepoParams): Promise<Repo> {
+    const body: Record<string, unknown> = {
+      name: params.name,
+      namespace_path: params.organization,
+    };
+    try {
+      return await this.request<Repo>(
+        "POST",
+        `${GitLabClient.p(params.owner, params.repo)}/fork`,
+        body,
+      );
+    } catch (err) {
+      if (err instanceof GitLabApiError && err.status === 409) {
+        const namespace =
+          params.organization ??
+          (await this.request<{ username?: string }>("GET", "/user")).username;
+        if (!namespace) {
+          throw err;
+        }
+        return this.request<Repo>(
+          "GET",
+          `/projects/${encodeURIComponent(`${namespace}/${params.repo}`)}`,
+        );
+      }
+      throw err;
+    }
+  }
+
   // ── Merge requests (the pull-request group) ──
 
   async listPullRequests(params: ListPullRequestsParams): Promise<PullRequest[]> {
@@ -1100,7 +1364,10 @@ export class GitLabClient {
     const path =
       `${GitLabClient.p(params.owner, params.repo)}/merge_requests` +
       GitLabClient.qs({
-        state: GitLabClient.issueState(params.state),
+        // State is ALWAYS sent explicitly (defaults to "open"), matching the
+        // Gitea client: Gitea 29.0 changed its list default from all to open
+        // (go-gitea/gitea#40078), so both platforms filter identically.
+        state: GitLabClient.issueState(params.state ?? "open"),
         labels: params.labels,
         order_by: orderBy,
         sort,
@@ -1177,9 +1444,14 @@ export class GitLabClient {
     const body: Record<string, unknown> = {
       squash: params.Do === "squash" ? true : undefined,
       // GitLab has a single custom merge-commit message field; prefer the
-      // Gitea message body, falling back to the title field.
-      merge_commit_message: params.MergeMessageField ?? params.MergeTitleField,
-      squash_commit_message: params.Do === "squash" ? (params.MergeMessageField ?? undefined) : undefined,
+      // `merge_message` / `MergeMessageField` message body, falling back to
+      // the title field (merge_title / MergeTitleField).
+      merge_commit_message:
+        params.mergeMessage ?? params.MergeMessageField ?? params.mergeTitle ?? params.MergeTitleField,
+      squash_commit_message:
+        params.Do === "squash"
+          ? (params.mergeMessage ?? params.MergeMessageField ?? undefined)
+          : undefined,
       sha: params.SHA,
     };
     await this.request(
@@ -1213,6 +1485,390 @@ export class GitLabClient {
       `${GitLabClient.p(owner, repo)}/merge_requests/${index}/diffs` +
       GitLabClient.qs({ page, per_page: limit });
     return this.request<PullFile[]>("GET", path);
+  }
+
+  // ── Branches ──
+
+  async listBranches(params: ListBranchesParams): Promise<Branch[]> {
+    const path =
+      `${GitLabClient.p(params.owner, params.repo)}/repository/branches` +
+      GitLabClient.qs({ page: params.page, per_page: params.limit });
+    return this.request<Branch[]>("GET", path);
+  }
+
+  async getBranch(owner: string, repo: string, branch: string): Promise<Branch> {
+    return this.request<Branch>(
+      "GET",
+      `${GitLabClient.p(owner, repo)}/repository/branches/${encodeURIComponent(branch)}`,
+    );
+  }
+
+  async createBranch(params: CreateBranchParams): Promise<Branch> {
+    let ref = params.old_branch_name;
+    if (ref === undefined) {
+      // Gitea falls back to the repo default branch server-side; GitLab's
+      // `ref` is a required parameter with no such default, so resolve it.
+      const repoInfo = await this.getRepo(params.owner, params.repo);
+      ref = repoInfo.default_branch;
+    }
+    return this.request<Branch>(
+      "POST",
+      `${GitLabClient.p(params.owner, params.repo)}/repository/branches`,
+      { branch: params.new_branch_name, ref },
+    );
+  }
+
+  async deleteBranch(owner: string, repo: string, branch: string): Promise<void> {
+    await this.request(
+      "DELETE",
+      `${GitLabClient.p(owner, repo)}/repository/branches/${encodeURIComponent(branch)}`,
+    );
+  }
+
+  async compareCommits(params: CompareCommitsParams): Promise<Compare> {
+    const path =
+      `${GitLabClient.p(params.owner, params.repo)}/repository/compare` +
+      GitLabClient.qs({ from: params.base, to: params.head });
+    return this.request<Compare>("GET", path);
+  }
+
+  // ── Pull request reviews (GitLab approximation) ──
+  //
+  // GitLab has no review object, so the review tools are approximated:
+  //   list_pull_reviews <- the MR approvals API (APPROVED entries, keyed by
+  //     the approver's user ID) plus the MR's own notes (COMMENT entries;
+  //     `system` notes are GitLab's audit trail and are excluded).
+  //   get_pull_review <- the MR note with that id (comment reviews only).
+  //   create_pull_review <- APPROVE: POST approve (plus the body as a note
+  //     when given); REQUEST_CHANGES: the body as a note plus POST
+  //     unapprove (a 403/404 — nothing to withdraw, or the endpoint is
+  //     withheld — is tolerated so the note still records the change
+  //     request); COMMENT: a plain note. Line comments go through POST
+  //     discussions with a `position` built from the MR's diff_refs
+  //     (side 'old' → old_line, default 'new' → new_line).
+  //   list_pull_review_comments <- the MR's discussions flattened into their
+  //     notes (system notes excluded) — the id source for resolve/reply.
+
+  /** Post one merge-request note — GitLab's stand-in for a review body. */
+  private async postMergeRequestNote(
+    owner: string,
+    repo: string,
+    index: number,
+    body: string,
+  ): Promise<GitLabMrNote> {
+    return this.request<GitLabMrNote>(
+      "POST",
+      `${GitLabClient.p(owner, repo)}/merge_requests/${index}/notes`,
+      { body },
+    );
+  }
+
+  /**
+   * Anchor every line comment as a GitLab discussion. The position payload
+   * requires the MR's three diff SHAs, so the merge request itself is read
+   * first; a diff-less merge request cannot anchor line comments and fails
+   * with a typed 400 before any discussion is posted.
+   */
+  private async postMergeRequestDiscussions(
+    owner: string,
+    repo: string,
+    index: number,
+    comments: CreatePullReviewParams["comments"],
+  ): Promise<number> {
+    const toPost = comments ?? [];
+    if (toPost.length === 0) return 0;
+    const mr = await this.request<{ diff_refs?: GitLabDiffRefs }>(
+      "GET",
+      `${GitLabClient.p(owner, repo)}/merge_requests/${index}`,
+    );
+    if (!mr.diff_refs) {
+      throw new GitLabApiError(
+        400,
+        "Bad Request",
+        "the merge request has no diff_refs — line comments cannot be anchored without the base/head SHAs",
+      );
+    }
+    for (const c of toPost) {
+      await this.request<GitLabDiscussion>(
+        "POST",
+        `${GitLabClient.p(owner, repo)}/merge_requests/${index}/discussions`,
+        {
+          body: c.body,
+          position: {
+            position_type: "text",
+            base_sha: mr.diff_refs.base_sha,
+            start_sha: mr.diff_refs.start_sha,
+            head_sha: mr.diff_refs.head_sha,
+            old_path: c.path,
+            new_path: c.path,
+            old_line: c.side === "old" ? c.line : undefined,
+            new_line: c.side === "old" ? undefined : c.line,
+          },
+        },
+      );
+    }
+    return toPost.length;
+  }
+
+  async listPullReviews(params: ListPullReviewsParams): Promise<PullReview[]> {
+    const p = GitLabClient.p(params.owner, params.repo);
+    const [approvals, notes] = await Promise.all([
+      this.request<GitLabApprovals>("GET", `${p}/merge_requests/${params.index}/approvals`),
+      this.request<GitLabMrNote[]>(
+        "GET",
+        `${p}/merge_requests/${params.index}/notes` +
+          GitLabClient.qs({
+            sort: "asc",
+            order_by: "created_at",
+            page: params.page,
+            per_page: params.limit,
+          }),
+      ),
+    ]);
+    const approvalReviews: PullReview[] = (approvals.approved_by ?? []).map(({ user }) => ({
+      id: user.id,
+      user,
+      state: "APPROVED",
+      body: "",
+      official: true,
+      comments_count: 0,
+    }));
+    const commentReviews: PullReview[] = notes
+      .filter((n) => n.system !== true)
+      .map((n) => ({
+        id: n.id,
+        user: n.author,
+        state: "COMMENT",
+        body: n.body,
+        comments_count: 0,
+        submitted_at: n.created_at,
+      }));
+    return [...approvalReviews, ...commentReviews];
+  }
+
+  async getPullReview(owner: string, repo: string, index: number, id: number): Promise<PullReview> {
+    // GitLab has no review object; a review is fetched as the MR note with
+    // the requested id (comment reviews only — a 404 propagates unchanged).
+    const note = await this.request<GitLabMrNote>(
+      "GET",
+      `${GitLabClient.p(owner, repo)}/merge_requests/${index}/notes/${id}`,
+    );
+    return {
+      id: note.id,
+      user: note.author,
+      state: "COMMENT",
+      body: note.body,
+      submitted_at: note.created_at,
+    };
+  }
+
+  async createPullReview(params: CreatePullReviewParams): Promise<PullReview> {
+    const { owner, repo, index } = params;
+    const lineComments = await this.postMergeRequestDiscussions(owner, repo, index, params.comments);
+
+    if (params.event === "APPROVE") {
+      const approvals = await this.request<GitLabApprovals>(
+        "POST",
+        `${GitLabClient.p(owner, repo)}/merge_requests/${index}/approve`,
+      );
+      const approver = approvals.approved_by?.[approvals.approved_by.length - 1]?.user;
+      const note = params.body
+        ? await this.postMergeRequestNote(owner, repo, index, params.body)
+        : undefined;
+      return {
+        id: approver?.id ?? 0,
+        user: approver,
+        state: "APPROVED",
+        body: note?.body ?? "",
+        official: true,
+        comments_count: lineComments,
+      };
+    }
+
+    if (params.event === "REQUEST_CHANGES") {
+      // The note goes out first: it records the change request even when the
+      // approval withdrawal below turns out to be a no-op.
+      const note = params.body
+        ? await this.postMergeRequestNote(owner, repo, index, params.body)
+        : undefined;
+      try {
+        await this.request(
+          "POST",
+          `${GitLabClient.p(owner, repo)}/merge_requests/${index}/unapprove`,
+        );
+      } catch (err) {
+        // Structured-status tolerance only: a merge request that currently
+        // carries no approval (or an endpoint the instance withholds) is
+        // already in the desired "not approved" state, and the note above
+        // records the change request. Every other status propagates.
+        if (!(err instanceof GitLabApiError && (err.status === 403 || err.status === 404))) throw err;
+      }
+      return {
+        id: note?.id ?? 0,
+        user: note?.author,
+        state: "REQUEST_CHANGES",
+        body: note?.body ?? "",
+        comments_count: lineComments,
+      };
+    }
+
+    // COMMENT — a plain note; with only line comments there is no summary
+    // note to return.
+    if (!params.body && lineComments === 0) {
+      throw new GitLabApiError(
+        400,
+        "Bad Request",
+        "a COMMENT review on GitLab needs at least a body or a line comment",
+      );
+    }
+    const note = params.body
+      ? await this.postMergeRequestNote(owner, repo, index, params.body)
+      : undefined;
+    return {
+      id: note?.id ?? 0,
+      user: note?.author,
+      state: "COMMENT",
+      body: note?.body ?? "",
+      comments_count: lineComments,
+    };
+  }
+
+  async updatePullReview(params: UpdatePullReviewParams): Promise<PullReview> {
+    // GitLab has no review object; comment reviews are MR notes, so an update
+    // edits the note body in place. Approval-derived ids (user IDs) are not
+    // note ids and 404 here, the same way they do in getPullReview.
+    const note = await this.request<GitLabMrNote>(
+      "PUT",
+      `${GitLabClient.p(params.owner, params.repo)}/merge_requests/${params.index}/notes/${params.id}`,
+      { body: params.body },
+    );
+    return {
+      id: note.id,
+      user: note.author,
+      state: "COMMENT",
+      body: note.body,
+      submitted_at: note.created_at,
+    };
+  }
+
+  async resolveReviewComment(params: ResolveReviewCommentParams): Promise<void> {
+    // GitLab resolves whole discussions, not individual notes: locate the
+    // discussion wrapping the note first, then flip its `resolved` flag.
+    const discussion = await this.findDiscussionByNoteId(
+      params.owner,
+      params.repo,
+      params.index,
+      params.id,
+    );
+    await this.request(
+      "PUT",
+      `${GitLabClient.p(params.owner, params.repo)}/merge_requests/${params.index}/discussions/${encodeURIComponent(String(discussion.id))}` +
+        GitLabClient.qs({ resolved: params.resolved }),
+    );
+  }
+
+  async replyReviewComment(params: ReplyReviewCommentParams): Promise<PullReviewComment> {
+    const discussion = await this.findDiscussionByNoteId(
+      params.owner,
+      params.repo,
+      params.index,
+      params.id,
+    );
+    const raw = await this.request<GitLabMrNote | GitLabDiscussion>(
+      "POST",
+      `${GitLabClient.p(params.owner, params.repo)}/merge_requests/${params.index}/discussions/${encodeURIComponent(String(discussion.id))}/notes`,
+      { body: params.body },
+    );
+    // The endpoint is documented to answer 201 with the new note, but some
+    // GitLab versions answer with the discussion — accept either. A missing
+    // body (204/empty) or a note-less discussion fails typed here instead of
+    // surfacing a native TypeError downstream.
+    const note =
+      raw && "notes" in raw && Array.isArray(raw.notes)
+        ? (raw.notes[raw.notes.length - 1] as GitLabMrNote | undefined)
+        : (raw as GitLabMrNote | undefined);
+    if (!note) {
+      throw new GitLabApiError(
+        500,
+        "Internal Server Error",
+        `the reply to review comment ${params.id} in merge request ${params.index} produced no note (empty response or discussion without notes)`,
+      );
+    }
+    return {
+      id: note.id,
+      body: note.body,
+      user: note.author,
+      path: note.path ?? "",
+      created_at: note.created_at,
+    };
+  }
+
+  /**
+   * List every review comment of a merge request by flattening its
+   * discussions into their notes — the id-discovery entry for
+   * resolve_review_comment / reply_review_comment, which address notes by id.
+   * Each note maps onto the shared PullReviewComment contract; system notes
+   * (GitLab's audit trail) are excluded, matching list_pull_reviews. A
+   * discussion-level `resolved` flag has no shared-shape equivalent, so it is
+   * not surfaced here — flip it with resolve_review_comment to change it.
+   */
+  async listPullReviewComments(params: ListPullReviewCommentsParams): Promise<PullReviewComment[]> {
+    const comments: PullReviewComment[] = [];
+    const pageSize = params.limit ?? 100;
+    for (let page = params.page ?? 1; page <= MAX_LINK_PAGES; page++) {
+      const discussions = await this.request<GitLabDiscussion[]>(
+        "GET",
+        `${GitLabClient.p(params.owner, params.repo)}/merge_requests/${params.index}/discussions` +
+          GitLabClient.qs({ per_page: pageSize, page }),
+      );
+      for (const discussion of discussions) {
+        for (const note of discussion.notes ?? []) {
+          if (note.system === true) continue;
+          comments.push({
+            id: note.id,
+            body: note.body,
+            user: note.author,
+            path: note.path ?? "",
+            created_at: note.created_at,
+            updated_at: note.updated_at,
+          });
+        }
+      }
+      if (discussions.length < pageSize) break;
+    }
+    return comments;
+  }
+
+  /**
+   * Find the GitLab discussion that wraps a given note id. This surface
+   * addresses review comments by note id (the ids list_pull_reviews and
+   * get_pull_review hand out), while resolve and reply only exist at the
+   * discussion level. Plain notes sit in single-note discussions too, so
+   * every note resolves to exactly one discussion; a note GitLab never
+   * returns fails with a typed 404 before any write is attempted.
+   */
+  private async findDiscussionByNoteId(
+    owner: string,
+    repo: string,
+    index: number,
+    noteId: number,
+  ): Promise<GitLabDiscussion> {
+    const pageSize = 100;
+    for (let page = 1; page <= MAX_LINK_PAGES; page++) {
+      const discussions = await this.request<GitLabDiscussion[]>(
+        "GET",
+        `${GitLabClient.p(owner, repo)}/merge_requests/${index}/discussions` +
+          GitLabClient.qs({ per_page: pageSize, page }),
+      );
+      const hit = discussions.find((d) => (d.notes ?? []).some((n) => n.id === noteId));
+      if (hit) return hit;
+      if (discussions.length < pageSize) break;
+    }
+    throw new GitLabApiError(
+      404,
+      "Not Found",
+      `no merge request discussion contains note ${noteId}`,
+    );
   }
 
   // ── Pipelines (the Actions group) ──
@@ -1263,6 +1919,38 @@ export class GitLabClient {
     throw new GitLabUnsupportedError(
       "rerun_action_run_failed_jobs",
       "GitLab retries whole pipelines (POST /projects/:id/pipelines/:pipeline_id/retry), not only their failed jobs — use rerun_action_run",
+    );
+  }
+
+  /** List the jobs of one pipeline (GitLab's counterpart of a workflow run). */
+  async listWorkflowJobs(params: ListWorkflowJobsParams): Promise<ActionWorkflowJobsResponse> {
+    // GitLab's job list filters by `scope[]` (repeated array parameter); a
+    // single Gitea-style status maps to one scope value. Job status words
+    // partially overlap (canceled vs cancelled) — pass-through, documented in
+    // the README.
+    const searchParams = new URLSearchParams();
+    if (params.status) searchParams.set("scope[]", params.status);
+    if (params.page) searchParams.set("page", String(params.page));
+    if (params.limit) searchParams.set("per_page", String(params.limit));
+    const query = searchParams.toString();
+    const path =
+      `${GitLabClient.p(params.owner, params.repo)}/pipelines/${params.runId}/jobs` +
+      (query ? `?${query}` : "");
+    const jobs = await this.request<ActionWorkflowJob[]>("GET", path);
+    return { total_count: jobs.length, jobs };
+  }
+
+  /** Fetch one job's trace. GitLab answers with a plain text log blob, not JSON. */
+  async getWorkflowJobLogs(owner: string, repo: string, jobId: number): Promise<string> {
+    const path = `${GitLabClient.p(owner, repo)}/jobs/${jobId}/trace`;
+    return this.request<string>("GET", path, undefined, { responseKind: "text" });
+  }
+
+  /** Permanently delete one pipeline (the Actions-run analogue) and its jobs. */
+  async deleteWorkflowRun(owner: string, repo: string, runId: number): Promise<void> {
+    await this.request(
+      "DELETE",
+      `${GitLabClient.p(owner, repo)}/pipelines/${runId}`,
     );
   }
 
@@ -1410,17 +2098,198 @@ export class GitLabClient {
     );
   }
 
-  // ── Projects (placeholder — parity with the Gitea client) ──
+  // ── Repository contents & code search ──
 
-  async listProjects(_params: ListProjectsParams): Promise<Project[]> {
-    return [];
+  /**
+   * Read one file (`GET /projects/:id/repository/files/:file_path?ref=`),
+   * mapped onto the shared `ContentsEntry` contract with the base64 payload
+   * decoded. GitLab's files API serves files only — a directory path 404s
+   * (use the repository tree API in a client). `ref` is required by GitLab;
+   * when omitted the project's default branch is resolved first, matching
+   * the Gitea semantics.
+   */
+  async getFileContents(params: GetFileContentsParams): Promise<ContentsEntry | ContentsEntry[]> {
+    let ref = params.ref;
+    if (ref === undefined) {
+      const project = await this.request<GitLabProject>(
+        "GET",
+        GitLabClient.p(params.owner, params.repo),
+      );
+      ref = project.default_branch;
+    }
+    // GitLab documents the file path fully URL-encoded (slashes as %2F).
+    const encodedPath = encodeURIComponent(params.filepath);
+    const raw = await this.request<GitLabFileContents>(
+      "GET",
+      `${GitLabClient.p(params.owner, params.repo)}/repository/files/${encodedPath}${GitLabClient.qs({ ref })}`,
+    );
+    return GitLabClient.toContentsEntry(raw);
   }
 
-  async getProject(params: GetProjectParams): Promise<Project> {
-    throw new GitLabApiError(
-      404,
-      "Not Found",
-      "Repository project boards are not implemented for GitLab (placeholder, mirroring the Gitea client)",
+  /** GitLab repository file record (files API response). */
+  private static toContentsEntry(raw: GitLabFileContents): ContentsEntry {
+    let content = raw.content ?? null;
+    let encoding: string | undefined = raw.encoding;
+    if (raw.encoding === "base64" && content !== null) {
+      content = Buffer.from(content, "base64").toString("utf-8");
+      encoding = undefined;
+    }
+    return {
+      name: raw.file_name ?? raw.file_path ?? "",
+      path: raw.file_path ?? "",
+      sha: raw.blob_id ?? "",
+      type: "file",
+      size: raw.size ?? 0,
+      encoding,
+      content,
+      download_url: null,
+      last_commit_sha: raw.last_commit_id,
+    };
+  }
+
+  /**
+   * Search one project's code blobs (`GET /projects/:id/search?scope=blobs`),
+   * mapped onto the shared `CodeSearchResults` contract. Basic (non-Elastic)
+   * GitLab instances without Advanced Search reject the `blobs` scope — that
+   * surfaces as the API's own error. An explicit `ref` is passed through;
+   * without one GitLab searches the default branch.
+   */
+  async searchCode(params: SearchCodeParams): Promise<CodeSearchResults> {
+    const path =
+      `${GitLabClient.p(params.owner, params.repo)}/search` +
+      GitLabClient.qs({
+        scope: "blobs",
+        search: params.q,
+        ref: params.ref,
+        page: params.page,
+        per_page: params.limit,
+      });
+    const blobs = await this.request<GitLabBlobSearchHit[]>("GET", path);
+    return GitLabClient.toCodeSearchResults(blobs);
+  }
+
+  /** Map `scope=blobs` hits onto the shared code-search envelope. */
+  private static toCodeSearchResults(blobs: GitLabBlobSearchHit[]): CodeSearchResults {
+    return {
+      total_count: blobs.length,
+      items: blobs.map((blob) => ({
+        name: blob.basename ?? blob.filename ?? "",
+        path: blob.path ?? "",
+        language: undefined,
+        text_matches: blob.data === undefined ? undefined : [{ text: blob.data }],
+      })),
+    };
+  }
+
+  // ── Commit maintenance (cherry-pick / revert) ──
+
+  /**
+   * Cherry-pick a commit (`POST /projects/:id/repository/commits/:sha/cherry_pick`),
+   * mapped onto the shared `CommitWriteResult` contract. GitLab commits the
+   * result to `branch` (required) and honors `dry_run` and `message`; the
+   * remaining Gitea options (`new_branch`, `force_push`, `signoff`, the
+   * author/committer identities and dates) are parameter-level gaps per the
+   * established precedent.
+   */
+  async cherryPickCommit(params: CherryPickCommitParams): Promise<CommitWriteResult> {
+    return this.commitWrite("cherry_pick", params);
+  }
+
+  /**
+   * Revert a commit (`POST /projects/:id/repository/commits/:sha/revert`) —
+   * same contract as the cherry-pick mirror, except GitLab's revert endpoint
+   * accepts no `message` (it composes "Revert ..." itself).
+   */
+  async revertCommit(params: RevertCommitParams): Promise<CommitWriteResult> {
+    return this.commitWrite("revert", params);
+  }
+
+  /** Shared body of the GitLab commit-write mirrors. */
+  private async commitWrite(
+    endpoint: string,
+    params: CherryPickCommitParams,
+  ): Promise<CommitWriteResult> {
+    const unsupported = GitLabClient.commitWriteUnsupported(endpoint, params);
+    if (unsupported !== null) {
+      throw new GitLabUnsupportedError(`${endpoint} with ${unsupported}`, GitLabClient.COMMIT_WRITE_GAP);
+    }
+    let branch = params.branch;
+    if (branch === undefined) {
+      const project = await this.request<GitLabProject>(
+        "GET",
+        GitLabClient.p(params.owner, params.repo),
+      );
+      branch = project.default_branch;
+    }
+    const raw = await this.request<GitLabCommit>(
+      "POST",
+      `${GitLabClient.p(params.owner, params.repo)}/repository/commits/${encodeURIComponent(params.sha)}/${endpoint}`,
+      {
+        branch,
+        // GitLab's commits API honors `message` on cherry-pick only; revert
+        // composes its own message. `dry_run` is accepted on both.
+        message: endpoint === "cherry_pick" ? params.message : undefined,
+        dry_run: params.dry_run,
+      },
+    );
+    return GitLabClient.toCommitWriteResult(raw);
+  }
+
+  /** Options Gitea's cherry-pick/revert accept that GitLab's API does not. */
+  private static COMMIT_WRITE_GAP =
+    "GitLab has no new_branch/force_push/signoff/identity/date options, and its revert endpoint accepts no message";
+
+  /** The first unsupported option in the params, or null when all map. */
+  private static commitWriteUnsupported(
+    endpoint: string,
+    params: CherryPickCommitParams,
+  ): string | null {
+    if (params.new_branch !== undefined) return "new_branch";
+    if (params.force_push !== undefined) return "force_push";
+    if (params.signoff !== undefined) return "signoff";
+    if (params.author !== undefined) return "author";
+    if (params.committer !== undefined) return "committer";
+    if (params.dates !== undefined) return "dates";
+    if (endpoint === "revert" && params.message !== undefined) return "message";
+    return null;
+  }
+
+  /** Map a GitLab commit record onto the shared commit-write contract. */
+  private static toCommitWriteResult(raw: GitLabCommit): CommitWriteResult {
+    return {
+      commit: {
+        sha: raw.id,
+        html_url: raw.web_url,
+        message: raw.message ?? raw.title,
+        author: { name: raw.author_name, email: raw.author_email, date: raw.authored_date },
+        committer: { name: raw.committer_name, email: raw.committer_email, date: raw.committed_date },
+      },
+    };
+  }
+
+  // ── Projects & merge queue (no GitLab counterpart) ──
+
+  async listProjects(_params: ListProjectsParams): Promise<Project[]> {
+    void _params;
+    throw new GitLabUnsupportedError(
+      "list_projects",
+      "GitLab has no project-board REST API (its Premium issue boards are a different object from Gitea projects)",
+    );
+  }
+
+  async getProject(_params: GetProjectParams): Promise<Project> {
+    void _params;
+    throw new GitLabUnsupportedError(
+      "get_project",
+      "GitLab has no project-board REST API (its Premium issue boards are a different object from Gitea projects)",
+    );
+  }
+
+  async listMergeQueue(_params: ListMergeQueueParams): Promise<MergeQueueEntry> {
+    void _params;
+    throw new GitLabUnsupportedError(
+      "list_merge_queue",
+      "GitLab has no merge-queue REST API (merge trains are Premium-only and expose no read endpoint)",
     );
   }
 }

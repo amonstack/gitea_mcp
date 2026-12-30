@@ -30,8 +30,10 @@ jobs:
     name: Fail on new open file-access-to-http alerts
     runs-on: ubuntu-latest
     # Only the default branch's completed CodeQL runs carry the canonical
-    # alert state; fork PR analyses do not upload to the base repo.
-    if: github.event.workflow_run.head_branch == 'master' && github.event.workflow_run.conclusion == 'success'
+    # alert state; fork PR analyses do not upload to the base repo. The
+    # head_repository check also keeps a fork branch named `master` from
+    # spoofing the head_branch condition.
+    if: github.event.workflow_run.head_branch == 'master' && github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.conclusion == 'success'
 
     steps:
       - name: Fail when an open js/file-access-to-http alert exists

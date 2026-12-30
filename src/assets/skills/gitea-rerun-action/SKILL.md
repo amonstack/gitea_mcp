@@ -14,6 +14,7 @@ Rerun one completed Actions workflow run. Tools: `get_action_run`, `rerun_action
 ## Prerequisites
 - Resolve `owner`+`repo`: pass explicitly, else `GITEA_DEFAULT_OWNER`/`GITEA_DEFAULT_REPO`, else `resolve_repo` (gitea-resolve-repo).
 - Requires Gitea 1.26.0+ for the rerun endpoints. Rerunning consumes CI minutes and resources — always confirm the runId, the rerun scope (full vs failed-only), and the user's intent BEFORE calling either rerun tool.
+- Per-job diagnosis before a failed-only rerun: `list_workflow_jobs` (Gitea 1.25.0+) shows WHICH jobs failed; its log tool `get_workflow_job_logs` (Gitea 1.24.0+) returns the raw log text. Both answer with an isError gate message on older servers — degrade to `get_action_run` (run-level) and the run's `html_url` instead. Check `gitea_status` → `serverVersion` first when unsure.
 
 ## Flow
 1. CHECK STATUS: `get_action_run({ runId })` — verify the run has COMPLETED (status is one of: success, failure, cancelled, skipped). If still ACTIVE (queued, waiting, in_progress, running, pending), STOP — cannot rerun an active run; use gitea-cancel-action if you want to stop it first.

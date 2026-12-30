@@ -127,10 +127,23 @@ export function orderSchemesForCredentialStore(username?: string): AuthScheme[] 
  * username only happens for malformed credential-store entries; Gitea
  * rejects basic auth without a username, so the attempt will fail and the
  * state machine will advance).
+ *
+ * Rejects CR/LF/NUL control characters (audit F7): they would split or
+ * corrupt the `Authorization` header, and undici's invalid-header TypeError
+ * embeds the offending value in its message — which would carry the secret
+ * back to the MCP client through the SDK's error echoing. The rejection is
+ * checked here, the single header-building point, with a fixed message that
+ * never includes the offending value.
  */
 export function buildAuthHeader(candidate: CandidateCredential, scheme: AuthScheme): string {
+  if (/[\r\n\0]/.test(candidate.secret)) {
+    throw new Error("Credential rejected: the secret contains CR/LF/NUL control characters and cannot be sent in an Authorization header.");
+  }
   if (scheme === "basic") {
     const user = candidate.username ?? "oauth2";
+    if (/[\r\n\0]/.test(user)) {
+      throw new Error("Credential rejected: the username contains CR/LF/NUL control characters and cannot be sent in an Authorization header.");
+    }
     const encoded = Buffer.from(`${user}:${candidate.secret}`).toString("base64");
     return `Basic ${encoded}`;
   }

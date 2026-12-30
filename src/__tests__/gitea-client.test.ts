@@ -1,5 +1,14 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { GiteaClient, GiteaApiError, NotConfiguredError } from "../gitea-client.js";
+import {
+  GiteaClient,
+  GiteaApiError,
+  NotConfiguredError,
+  PathTraversalError,
+  assertApiPathHasNoDotSegments,
+  assertApiUrlWithinBase,
+  decodeUrlPathSegment,
+  encodePathSegment,
+} from "../gitea-client.js";
 import { buildAuthHeader } from "../credentials.js";
 import type { CandidateCredential } from "../credentials.js";
 
@@ -185,6 +194,96 @@ describe("GiteaClient", () => {
       const status = client.getCredentialStatus();
       expect(status.totalCandidates).toBe(1);
     });
+
+    it("updates only candidates when baseUrl is omitted, leaving the connection untouched", () => {
+      const client = new GiteaClient({
+        baseUrl: "https://keep.example",
+        candidates: [{ source: "env", secret: "oldtok", schemes: ["token"], status: "pending", nextSchemeIndex: 0 }],
+      });
+      client.configure({
+        candidates: [
+          { source: "env", secret: "newtok", schemes: ["token"], status: "active", nextSchemeIndex: 1, activeScheme: "token" as const },
+          { source: "credential-store", username: "alice", secret: "newtok2", schemes: ["basic" as const, "token" as const], status: "exhausted", nextSchemeIndex: 2, lastError: "401" },
+        ],
+      });
+      expect(client.getBaseUrl()).toBe("https://keep.example");
+      const status = client.getCredentialStatus();
+      expect(status.configured).toBe(true);
+      expect(status.baseUrl).toBe("https://keep.example");
+      // The candidate list was replaced (1 → 2) and every replacement is a
+      // fully reset state machine — pending, no locked scheme, no error trail.
+      expect(status.totalCandidates).toBe(2);
+      for (const summary of status.candidates) {
+        expect(summary.status).toBe("pending");
+        expect(summary.activeScheme).toBeNull();
+        expect(summary.lastError).toBeNull();
+        expect(summary.lastTriedScheme).toBeNull();
+      }
+    });
+  });
+
+  describe("getServerVersion()", () => {
+    it("fetches GET /api/v1/version and returns the version string", async () => {
+      const fetchMock = stubFetch(buildResponse({ version: "1.24.6" }));
+      const client = new GiteaClient({ baseUrl: "https://g.example", token: "t" });
+      await expect(client.getServerVersion()).resolves.toBe("1.24.6");
+      expect(lastCall(fetchMock).url).toBe("https://g.example/api/v1/version");
+      expect(lastCall(fetchMock).init.method).toBe("GET");
+    });
+
+    it("caches the successful result — fetch runs once across calls", async () => {
+      const fetchMock = stubFetch(buildResponse({ version: "29.0.0" }));
+      const client = new GiteaClient({ baseUrl: "https://g.example", token: "t" });
+      await expect(client.getServerVersion()).resolves.toBe("29.0.0");
+      await expect(client.getServerVersion()).resolves.toBe("29.0.0");
+      await expect(client.getServerVersion()).resolves.toBe("29.0.0");
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("resolves to null on HTTP errors and never throws (failure is cached)", async () => {
+      const fetchMock = stubFetch(buildResponse("boom", 500, "Internal Server Error"));
+      const client = new GiteaClient({ baseUrl: "https://g.example", token: "t" });
+      await expect(client.getServerVersion()).resolves.toBeNull();
+      await expect(client.getServerVersion()).resolves.toBeNull();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("resolves to null when the response lacks a version field", async () => {
+      stubFetch(buildResponse({}));
+      const client = new GiteaClient({ baseUrl: "https://g.example", token: "t" });
+      await expect(client.getServerVersion()).resolves.toBeNull();
+    });
+
+    it("resolves to null without any fetch when unconfigured", async () => {
+      const fetchMock = stubFetch(buildResponse({ version: "1.0.0" }));
+      const client = new GiteaClient({});
+      await expect(client.getServerVersion()).resolves.toBeNull();
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it("configure() clears the cache so the (possibly new) instance is probed again", async () => {
+      const fetchMock = stubFetch(buildResponse({ version: "1.24.6" }));
+      const client = new GiteaClient({ baseUrl: "https://old.example", token: "t" });
+      await expect(client.getServerVersion()).resolves.toBe("1.24.6");
+      client.configure({ baseUrl: "https://new.example" });
+      await expect(client.getServerVersion()).resolves.toBe("1.24.6");
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(fetchMock.mock.calls[1][0]).toBe("https://new.example/api/v1/version");
+    });
+
+    it("resolves to null when the version string exceeds the 64-char guard (audit F4)", async () => {
+      stubFetch(buildResponse({ version: "1".repeat(65) }));
+      const client = new GiteaClient({ baseUrl: "https://g.example", token: "t" });
+      // Fail-open: an over-length version must never enter the cache,
+      // gitea_status output, or gate messages.
+      await expect(client.getServerVersion()).resolves.toBeNull();
+    });
+
+    it("keeps a version string of exactly the guard length", async () => {
+      stubFetch(buildResponse({ version: `${"1".repeat(60)}.0.0` }));
+      const client = new GiteaClient({ baseUrl: "https://g.example", token: "t" });
+      await expect(client.getServerVersion()).resolves.toBe(`${"1".repeat(60)}.0.0`);
+    });
   });
 
   describe("request helper", () => {
@@ -258,6 +357,39 @@ describe("GiteaClient", () => {
         "Gitea API error (500): Internal Server Error",
       );
     });
+
+    it("doRequest's own baseUrl guard throws NotConfiguredError when invoked directly on an unconfigured client", async () => {
+      // request() normally guards first; this exercises the defensive
+      // assertion inside doRequest itself by bypassing request() with a cast.
+      const fetchMock = stubFetch(buildResponse({}));
+      const client = new GiteaClient({});
+      const doRequest = (
+        client as unknown as { doRequest: (method: string, path: string) => Promise<unknown> }
+      ).doRequest;
+      await expect(doRequest.call(client, "GET", "/user/repos")).rejects.toThrow(NotConfiguredError);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it("degrades to an empty error body when the error response cannot be read", async () => {
+      // No stream body and a rejecting text(): readBodyText must not mask the
+      // HTTP status — the error keeps it with an empty body.
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue({
+          ok: false,
+          status: 502,
+          statusText: "Bad Gateway",
+          body: null,
+          text: () => Promise.reject(new Error("stream destroyed")),
+        }),
+      );
+      const client = new GiteaClient({ baseUrl: "https://g.example", token: "t" });
+      const err = (await client.getIssue("o", "r", 1).catch((e: unknown) => e)) as GiteaApiError;
+      expect(err).toBeInstanceOf(GiteaApiError);
+      expect(err.status).toBe(502);
+      expect(err.body).toBe("");
+      expect(err.message).toBe("Gitea API error (502): Bad Gateway");
+    });
   });
 
   describe("issues", () => {
@@ -326,6 +458,22 @@ describe("GiteaClient", () => {
       expect(init.method).toBe("PATCH");
     });
 
+    it("updateIssue serializes content_version when provided (1.26+ optimistic lock)", async () => {
+      const fetchMock = stubFetch(buildResponse({}));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await client.updateIssue({ owner: "o", repo: "r", index: 7, body: "new", content_version: 3 });
+      const body = JSON.parse(lastCall(fetchMock).init.body as string);
+      expect(body.body).toBe("new");
+      expect(body.content_version).toBe(3);
+    });
+
+    it("updateIssue omits content_version when not provided (old servers unaffected)", async () => {
+      const fetchMock = stubFetch(buildResponse({}));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await client.updateIssue({ owner: "o", repo: "r", index: 7, title: "renamed" });
+      expect(JSON.parse(lastCall(fetchMock).init.body as string)).not.toHaveProperty("content_version");
+    });
+
     it("deleteIssue sends DELETE and resolves void", async () => {
       const fetchMock = stubFetch(buildResponse(undefined, 204));
       const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
@@ -348,6 +496,49 @@ describe("GiteaClient", () => {
       const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
       await client.searchIssues({});
       expect(lastCall(fetchMock).url).toBe("https://g/api/v1/repos/issues/search");
+    });
+
+    it("searchIssues includes labels and pagination when set", async () => {
+      const fetchMock = stubFetch(buildResponse([]));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await client.searchIssues({ query: "crash", labels: "bug,ui", page: 2, limit: 50 });
+      expect(lastCall(fetchMock).url).toBe(
+        "https://g/api/v1/repos/issues/search?q=crash&labels=bug%2Cui&page=2&limit=50",
+      );
+    });
+  });
+
+  describe("issue assignees (1.27.0+)", () => {
+    it("addIssueAssignees POSTs the username list to the assignees endpoint", async () => {
+      const updated = { number: 5, assignees: [{ login: "alice" }, { login: "bob" }] };
+      const fetchMock = stubFetch(buildResponse(updated, 201));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      const result = await client.addIssueAssignees("o", "r", 5, ["alice", "bob"]);
+      const { url, init } = lastCall(fetchMock);
+      expect(url).toBe("https://g/api/v1/repos/o/r/issues/5/assignees");
+      expect(init.method).toBe("POST");
+      expect(JSON.parse(init.body as string)).toEqual({ assignees: ["alice", "bob"] });
+      expect(result).toEqual(updated);
+    });
+
+    it("removeIssueAssignees DELETEs with the username list body", async () => {
+      const fetchMock = stubFetch(buildResponse({ number: 5, assignees: [] }));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      const result = await client.removeIssueAssignees("o", "r", 5, ["alice"]);
+      const { url, init } = lastCall(fetchMock);
+      expect(url).toBe("https://g/api/v1/repos/o/r/issues/5/assignees");
+      expect(init.method).toBe("DELETE");
+      expect(JSON.parse(init.body as string)).toEqual({ assignees: ["alice"] });
+      expect(result).toEqual({ number: 5, assignees: [] });
+    });
+
+    it("addIssueAssignees URL-encodes owner and repo", async () => {
+      const fetchMock = stubFetch(buildResponse({}));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await client.addIssueAssignees("own er", "rep/o", 1, ["u"]);
+      expect(lastCall(fetchMock).url).toBe(
+        `https://g/api/v1/repos/${encodeURIComponent("own er")}/${encodeURIComponent("rep/o")}/issues/1/assignees`,
+      );
     });
   });
 
@@ -480,6 +671,13 @@ describe("GiteaClient", () => {
       expect(lastCall(fetchMock).url).toBe("https://g/api/v1/repos/o/r/labels?page=1&limit=20");
     });
 
+    it("listLabels without pagination sends no query string", async () => {
+      const fetchMock = stubFetch(buildResponse([]));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await client.listLabels("o", "r");
+      expect(lastCall(fetchMock).url).toBe("https://g/api/v1/repos/o/r/labels");
+    });
+
     it("createLabel posts label fields", async () => {
       const fetchMock = stubFetch(buildResponse({}));
       const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
@@ -603,6 +801,13 @@ describe("GiteaClient", () => {
       const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
       await client.listMilestones("o", "r", "open", 1, 10);
       expect(lastCall(fetchMock).url).toBe("https://g/api/v1/repos/o/r/milestones?state=open&page=1&limit=10");
+    });
+
+    it("listMilestones without filters sends no query string", async () => {
+      const fetchMock = stubFetch(buildResponse([]));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await client.listMilestones("o", "r");
+      expect(lastCall(fetchMock).url).toBe("https://g/api/v1/repos/o/r/milestones");
     });
 
     it("getMilestone builds the path", async () => {
@@ -736,11 +941,14 @@ describe("GiteaClient", () => {
       expect(lastCall(fetchMock).init.method).toBe("GET");
     });
 
-    it("listPullRequests omits query when no filters", async () => {
+    it("listPullRequests always sends an explicit state (defaults to open)", async () => {
       const fetchMock = stubFetch(buildResponse([]));
       const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
       await client.listPullRequests({ owner: "o", repo: "r" });
-      expect(lastCall(fetchMock).url).toBe("https://g/api/v1/repos/o/r/pulls");
+      // Gitea 29.0 changed the server-side default from all to open
+      // (go-gitea/gitea#40078); sending state explicitly keeps the result set
+      // identical on every version.
+      expect(lastCall(fetchMock).url).toBe("https://g/api/v1/repos/o/r/pulls?state=open");
     });
 
     it("getPullRequest builds the pull path", async () => {
@@ -782,6 +990,30 @@ describe("GiteaClient", () => {
       });
     });
 
+    it("updatePullRequest serializes content_version when provided (1.26+ optimistic lock)", async () => {
+      const fetchMock = stubFetch(buildResponse({ number: 7 }));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await client.updatePullRequest({ owner: "o", repo: "r", index: 7, body: "new text", content_version: 4 });
+      const body = JSON.parse(lastCall(fetchMock).init.body as string);
+      expect(body.body).toBe("new text");
+      expect(body.content_version).toBe(4);
+    });
+
+    it("updatePullRequest omits content_version when not provided (old servers unaffected)", async () => {
+      const fetchMock = stubFetch(buildResponse({ number: 7 }));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await client.updatePullRequest({ owner: "o", repo: "r", index: 7, title: "renamed" });
+      expect(JSON.parse(lastCall(fetchMock).init.body as string)).not.toHaveProperty("content_version");
+    });
+
+    it("updatePullRequest propagates the 409 conflict with status and body", async () => {
+      stubFetch(buildResponse("conflict", 409, "Conflict"));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await expect(
+        client.updatePullRequest({ owner: "o", repo: "r", index: 7, body: "x", content_version: 1 }),
+      ).rejects.toThrow("Gitea API error (409): conflict");
+    });
+
     it("isPullMerged returns true on 2xx", async () => {
       const fetchMock = stubFetch(buildResponse(undefined, 204));
       const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
@@ -819,6 +1051,30 @@ describe("GiteaClient", () => {
       expect(result).toBeUndefined();
     });
 
+    it("mergePullRequest maps merge_title/merge_message onto the wire fields", async () => {
+      const fetchMock = stubFetch(buildResponse(undefined, 200));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await client.mergePullRequest({
+        owner: "o", repo: "r", index: 9, Do: "merge",
+        mergeTitle: "T", mergeMessage: "M",
+      });
+      expect(JSON.parse(lastCall(fetchMock).init.body as string)).toEqual({
+        Do: "merge", MergeTitleField: "T", MergeMessageField: "M", SHA: undefined,
+      });
+    });
+
+    it("mergePullRequest prefers merge_title/merge_message over the raw wire fields", async () => {
+      const fetchMock = stubFetch(buildResponse(undefined, 200));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await client.mergePullRequest({
+        owner: "o", repo: "r", index: 9, Do: "squash",
+        mergeMessage: "new", MergeMessageField: "old",
+      });
+      expect(JSON.parse(lastCall(fetchMock).init.body as string)).toEqual({
+        Do: "squash", MergeTitleField: undefined, MergeMessageField: "new", SHA: undefined,
+      });
+    });
+
     it("listPullCommits builds the commits path with pagination", async () => {
       const fetchMock = stubFetch(buildResponse([]));
       const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
@@ -847,6 +1103,303 @@ describe("GiteaClient", () => {
       const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
       await client.listPullFiles("o", "r", 5);
       expect(lastCall(fetchMock).url).toBe("https://g/api/v1/repos/o/r/pulls/5/files");
+    });
+  });
+
+  describe("branches", () => {
+    it("listBranches builds the branches path with pagination", async () => {
+      const fetchMock = stubFetch(buildResponse([]));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await client.listBranches({ owner: "o", repo: "r", page: 1, limit: 30 });
+      expect(lastCall(fetchMock).url).toBe("https://g/api/v1/repos/o/r/branches?page=1&limit=30");
+      expect(lastCall(fetchMock).init.method).toBe("GET");
+    });
+
+    it("listBranches omits query when no pagination", async () => {
+      const fetchMock = stubFetch(buildResponse([]));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await client.listBranches({ owner: "o", repo: "r" });
+      expect(lastCall(fetchMock).url).toBe("https://g/api/v1/repos/o/r/branches");
+    });
+
+    it("getBranch URL-encodes a slash-containing branch name", async () => {
+      const fetchMock = stubFetch(buildResponse({ name: "feature/login-flow" }));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      const result = await client.getBranch("o", "r", "feature/login-flow");
+      expect(lastCall(fetchMock).url).toBe("https://g/api/v1/repos/o/r/branches/feature%2Flogin-flow");
+      expect(lastCall(fetchMock).init.method).toBe("GET");
+      expect(result).toEqual({ name: "feature/login-flow" });
+    });
+
+    it("getBranch propagates 404 for a missing branch", async () => {
+      stubFetch(buildResponse("{\"message\":\"branch not found\"}", 404, "Not Found"));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      const err: GiteaApiError = await client.getBranch("o", "r", "nope").then(
+        () => null,
+        (e) => e,
+      );
+      expect(err).toBeInstanceOf(GiteaApiError);
+      expect(err.status).toBe(404);
+    });
+
+    it("createBranch posts the create-branch body", async () => {
+      const fetchMock = stubFetch(buildResponse({ name: "release-1" }));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      const result = await client.createBranch({
+        owner: "o", repo: "r", new_branch_name: "release-1", old_branch_name: "main",
+      });
+      const { url, init } = lastCall(fetchMock);
+      expect(url).toBe("https://g/api/v1/repos/o/r/branches");
+      expect(init.method).toBe("POST");
+      expect(JSON.parse(init.body as string)).toEqual({
+        new_branch_name: "release-1",
+        old_branch_name: "main",
+      });
+      expect(result).toEqual({ name: "release-1" });
+    });
+
+    it("createBranch omits the source ref when omitted (server defaults to the default branch)", async () => {
+      const fetchMock = stubFetch(buildResponse({ name: "release-1" }));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await client.createBranch({ owner: "o", repo: "r", new_branch_name: "release-1" });
+      expect(JSON.parse(lastCall(fetchMock).init.body as string)).toEqual({
+        new_branch_name: "release-1",
+        old_branch_name: undefined,
+      });
+    });
+
+    it("deleteBranch sends DELETE to the encoded branch path", async () => {
+      const fetchMock = stubFetch(buildResponse(undefined, 204));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      const result = await client.deleteBranch("o", "r", "feature/login-flow");
+      expect(lastCall(fetchMock).url).toBe("https://g/api/v1/repos/o/r/branches/feature%2Flogin-flow");
+      expect(lastCall(fetchMock).init.method).toBe("DELETE");
+      expect(result).toBeUndefined();
+    });
+
+    it("deleteBranch propagates the protected-branch 403", async () => {
+      stubFetch(buildResponse("{\"message\":\"branch is protected\"}", 403, "Forbidden"));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      const err: GiteaApiError = await client.deleteBranch("o", "r", "main").then(
+        () => null,
+        (e) => e,
+      );
+      expect(err).toBeInstanceOf(GiteaApiError);
+      expect(err.status).toBe(403);
+    });
+
+    it("compareCommits builds the literal base...head basehead path", async () => {
+      const fetchMock = stubFetch(buildResponse({ total_commits: 0, commits: [] }));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      const result = await client.compareCommits({ owner: "o", repo: "r", base: "main", head: "feature" });
+      expect(lastCall(fetchMock).url).toBe("https://g/api/v1/repos/o/r/compare/main...feature");
+      expect(lastCall(fetchMock).init.method).toBe("GET");
+      expect(result).toEqual({ total_commits: 0, commits: [] });
+    });
+
+    it("compareCommits URL-encodes each side around the literal '...'", async () => {
+      const fetchMock = stubFetch(buildResponse({ total_commits: 2, commits: [] }));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await client.compareCommits({ owner: "o", repo: "r", base: "release/1.0", head: "feature/x" });
+      expect(lastCall(fetchMock).url).toBe("https://g/api/v1/repos/o/r/compare/release%2F1.0...feature%2Fx");
+    });
+  });
+
+  describe("pull request reviews", () => {
+    it("listPullReviews builds the reviews path with pagination", async () => {
+      const fetchMock = stubFetch(buildResponse([]));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await client.listPullReviews({ owner: "o", repo: "r", index: 5, page: 2, limit: 20 });
+      expect(lastCall(fetchMock).url).toBe("https://g/api/v1/repos/o/r/pulls/5/reviews?page=2&limit=20");
+      expect(lastCall(fetchMock).init.method).toBe("GET");
+    });
+
+    it("listPullReviews omits query when no pagination", async () => {
+      const fetchMock = stubFetch(buildResponse([]));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await client.listPullReviews({ owner: "o", repo: "r", index: 5 });
+      expect(lastCall(fetchMock).url).toBe("https://g/api/v1/repos/o/r/pulls/5/reviews");
+    });
+
+    it("getPullReview builds the review path", async () => {
+      const fetchMock = stubFetch(buildResponse({ id: 3, state: "APPROVED" }));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      const review = await client.getPullReview("o", "r", 5, 3);
+      expect(lastCall(fetchMock).url).toBe("https://g/api/v1/repos/o/r/pulls/5/reviews/3");
+      expect(lastCall(fetchMock).init.method).toBe("GET");
+      expect(review).toEqual({ id: 3, state: "APPROVED" });
+    });
+
+    it("createPullReview maps the APPROVE event to Gitea's APPROVED wire value", async () => {
+      const fetchMock = stubFetch(buildResponse({ id: 9, state: "APPROVED" }));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      const review = await client.createPullReview({ owner: "o", repo: "r", index: 5, event: "APPROVE", body: "LGTM" });
+      const { url, init } = lastCall(fetchMock);
+      expect(url).toBe("https://g/api/v1/repos/o/r/pulls/5/reviews");
+      expect(init.method).toBe("POST");
+      expect(JSON.parse(init.body as string)).toEqual({ event: "APPROVED", body: "LGTM", commit_id: undefined });
+      expect(review).toEqual({ id: 9, state: "APPROVED" });
+    });
+
+    it("createPullReview sends REQUEST_CHANGES and COMMENT verbatim", async () => {
+      const fetchMock = stubFetch(buildResponse({ id: 1 }));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await client.createPullReview({ owner: "o", repo: "r", index: 5, event: "REQUEST_CHANGES" });
+      await client.createPullReview({ owner: "o", repo: "r", index: 5, event: "COMMENT" });
+      expect(JSON.parse(fetchMock.mock.calls[0][1].body as string).event).toBe("REQUEST_CHANGES");
+      expect(JSON.parse(fetchMock.mock.calls[1][1].body as string).event).toBe("COMMENT");
+    });
+
+    it("createPullReview maps line comments onto Gitea's position fields", async () => {
+      const fetchMock = stubFetch(buildResponse({ id: 2, state: "REQUEST_CHANGES" }));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await client.createPullReview({
+        owner: "o", repo: "r", index: 5, event: "REQUEST_CHANGES", body: "fix this",
+        comments: [
+          { path: "src/a.ts", line: 12, body: "unused var" },
+          { path: "src/b.ts", line: 4, side: "old", body: "dropped export" },
+          { path: "src/c.ts", body: "general note" },
+        ],
+      });
+      expect(JSON.parse(lastCall(fetchMock).init.body as string)).toEqual({
+        event: "REQUEST_CHANGES",
+        body: "fix this",
+        commit_id: undefined,
+        comments: [
+          { path: "src/a.ts", body: "unused var", new_position: 12, old_position: undefined },
+          { path: "src/b.ts", body: "dropped export", new_position: undefined, old_position: 4 },
+          { path: "src/c.ts", body: "general note", new_position: undefined, old_position: undefined },
+        ],
+      });
+    });
+
+    it("createPullReview omits the comments key when none are given", async () => {
+      const fetchMock = stubFetch(buildResponse({ id: 1, state: "COMMENT" }));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await client.createPullReview({ owner: "o", repo: "r", index: 5, event: "APPROVE" });
+      expect("comments" in JSON.parse(lastCall(fetchMock).init.body as string)).toBe(false);
+    });
+
+    it("updatePullReview PUTs the replacement body to the review path", async () => {
+      const fetchMock = stubFetch(buildResponse({ id: 9, state: "APPROVED", body: "reworded" }));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      const result = await client.updatePullReview({
+        owner: "o", repo: "r", index: 5, id: 9, body: "reworded",
+      });
+      const { url, init } = lastCall(fetchMock);
+      expect(url).toBe("https://g/api/v1/repos/o/r/pulls/5/reviews/9");
+      expect(init.method).toBe("PUT");
+      expect(JSON.parse(init.body as string)).toEqual({ body: "reworded" });
+      expect(result).toEqual({ id: 9, state: "APPROVED", body: "reworded" });
+    });
+
+    it("updatePullReview percent-encodes owner and repo", async () => {
+      const fetchMock = stubFetch(buildResponse({ id: 9 }));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await client.updatePullReview({ owner: "a b", repo: "c/d", index: 5, id: 9, body: "x" });
+      expect(lastCall(fetchMock).url).toBe(
+        "https://g/api/v1/repos/a%20b/c%2Fd/pulls/5/reviews/9",
+      );
+    });
+
+    it("resolveReviewComment posts to resolve for resolved=true", async () => {
+      const fetchMock = stubFetch(buildResponse(undefined, 204));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      const result = await client.resolveReviewComment({
+        owner: "o", repo: "r", index: 5, id: 7, resolved: true,
+      });
+      const { url, init } = lastCall(fetchMock);
+      expect(url).toBe("https://g/api/v1/repos/o/r/pulls/comments/7/resolve");
+      expect(init.method).toBe("POST");
+      expect(init.body).toBeUndefined();
+      expect(result).toBeUndefined();
+    });
+
+    it("resolveReviewComment posts to unresolve for resolved=false", async () => {
+      const fetchMock = stubFetch(buildResponse(undefined, 204));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await client.resolveReviewComment({
+        owner: "o", repo: "r", index: 5, id: 7, resolved: false,
+      });
+      const { url } = lastCall(fetchMock);
+      expect(url).toBe("https://g/api/v1/repos/o/r/pulls/comments/7/unresolve");
+    });
+
+    it("resolveReviewComment surfaces API errors with status and body", async () => {
+      stubFetch(buildResponse({ message: "comment not found" }, 404, "Not Found"));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await expect(
+        client.resolveReviewComment({ owner: "o", repo: "r", index: 5, id: 7, resolved: true }),
+      ).rejects.toThrow(GiteaApiError);
+    });
+
+    it("replyReviewComment POSTs the body to the replies endpoint", async () => {
+      const fetchMock = stubFetch(buildResponse({ id: 77, body: "fixed" }, 201));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      const result = await client.replyReviewComment({
+        owner: "o", repo: "r", index: 5, id: 7, body: "fixed",
+      });
+      const { url, init } = lastCall(fetchMock);
+      expect(url).toBe("https://g/api/v1/repos/o/r/pulls/5/comments/7/replies");
+      expect(init.method).toBe("POST");
+      expect(JSON.parse(init.body as string)).toEqual({ body: "fixed" });
+      expect(result).toEqual({ id: 77, body: "fixed" });
+    });
+
+    it("listPullReviewComments builds the PR-wide comments path with pagination", async () => {
+      const comments = [
+        { id: 11, body: "nit", path: "src/a.ts", in_reply_to_id: 3, resolver: { id: 2, login: "kim" } },
+        { id: 12, body: "thread starter", path: "src/a.ts" },
+      ];
+      const fetchMock = stubFetch(buildResponse(comments));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      const result = await client.listPullReviewComments({ owner: "o", repo: "r", index: 5, page: 2, limit: 20 });
+      expect(lastCall(fetchMock).url).toBe("https://g/api/v1/repos/o/r/pulls/5/comments?page=2&limit=20");
+      expect(lastCall(fetchMock).init.method).toBe("GET");
+      expect(result).toEqual(comments);
+    });
+
+    it("listPullReviewComments omits query when no pagination", async () => {
+      const fetchMock = stubFetch(buildResponse([]));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await client.listPullReviewComments({ owner: "o", repo: "r", index: 5 });
+      expect(lastCall(fetchMock).url).toBe("https://g/api/v1/repos/o/r/pulls/5/comments");
+    });
+
+    it("listPullReviewComments percent-encodes owner and repo", async () => {
+      const fetchMock = stubFetch(buildResponse([]));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await client.listPullReviewComments({ owner: "a b", repo: "c/d", index: 5 });
+      expect(lastCall(fetchMock).url).toBe("https://g/api/v1/repos/a%20b/c%2Fd/pulls/5/comments");
+    });
+
+    it("listPullReviewComments surfaces API errors with status and body (endpoint is 29.0+)", async () => {
+      stubFetch(buildResponse({ message: "Not Found" }, 404, "Not Found"));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await expect(
+        client.listPullReviewComments({ owner: "o", repo: "r", index: 5 }),
+      ).rejects.toThrow("Gitea API error (404): ");
+    });
+
+    it("getPullRequest passes the 29.0 auto_merge field through untouched", async () => {
+      const autoMerge = {
+        merge_method: "squash",
+        commit_title: "squash title",
+        commit_message: "squash body",
+        enabled_by: { id: 3, login: "alice" },
+      };
+      stubFetch(buildResponse({ id: 5, mergeable: true, auto_merge: autoMerge }));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      const pr = await client.getPullRequest("o", "r", 5);
+      expect(pr.mergeable).toBe(true);
+      expect(pr.auto_merge).toEqual(autoMerge);
+    });
+
+    it("getPullRequest tolerates an absent auto_merge (older servers)", async () => {
+      stubFetch(buildResponse({ id: 5, mergeable: false }));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      const pr = await client.getPullRequest("o", "r", 5);
+      expect(pr.auto_merge).toBeUndefined();
     });
   });
 
@@ -914,6 +1467,55 @@ describe("GiteaClient", () => {
       const { url, init } = lastCall(fetchMock);
       expect(url).toBe("https://g/api/v1/repos/o/r/actions/runs/12/rerun-failed-jobs");
       expect(init.method).toBe("POST");
+      expect(result).toBeUndefined();
+    });
+
+    it("listWorkflowJobs builds the run jobs path with query and parses the envelope", async () => {
+      const jobs = { total_count: 2, jobs: [{ id: 11, name: "build", status: "success" }, { id: 12, name: "test", status: "failure" }] };
+      const fetchMock = stubFetch(buildResponse(jobs));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      const result = await client.listWorkflowJobs({ owner: "o", repo: "r", runId: 9, status: "failure", page: 2, limit: 50 });
+      const { url, init } = lastCall(fetchMock);
+      expect(url).toBe("https://g/api/v1/repos/o/r/actions/runs/9/jobs?status=failure&page=2&limit=50");
+      expect(init.method).toBe("GET");
+      expect(result).toEqual(jobs);
+    });
+
+    it("listWorkflowJobs omits the query when no filters", async () => {
+      const fetchMock = stubFetch(buildResponse({ total_count: 0, jobs: [] }));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await client.listWorkflowJobs({ owner: "o", repo: "r", runId: 9 });
+      expect(lastCall(fetchMock).url).toBe("https://g/api/v1/repos/o/r/actions/runs/9/jobs");
+    });
+
+    it("getWorkflowJobLogs returns the raw text blob (not JSON-parsed)", async () => {
+      // The endpoint answers text/plain — a body like "{a: 1}" must NOT be
+      // JSON-parsed into an object.
+      const blob = "2026-01-01T00:00:00Z ##[group]Run node build.js\nok\n";
+      const fetchMock = stubFetch(buildResponse(blob));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      const result = await client.getWorkflowJobLogs("o", "r", 88);
+      const { url, init } = lastCall(fetchMock);
+      expect(url).toBe("https://g/api/v1/repos/o/r/actions/jobs/88/logs");
+      expect(init.method).toBe("GET");
+      expect(result).toBe(blob);
+    });
+
+    it("getWorkflowJobLogs throws with status and body on error", async () => {
+      stubFetch(buildResponse("no such job", 404, "Not Found"));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await expect(client.getWorkflowJobLogs("o", "r", 88)).rejects.toThrow(
+        "Gitea API error (404): no such job",
+      );
+    });
+
+    it("deleteWorkflowRun DELETEs the run and resolves void on 204", async () => {
+      const fetchMock = stubFetch(buildResponse(undefined, 204));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      const result = await client.deleteWorkflowRun("o", "r", 9);
+      const { url, init } = lastCall(fetchMock);
+      expect(url).toBe("https://g/api/v1/repos/o/r/actions/runs/9");
+      expect(init.method).toBe("DELETE");
       expect(result).toBeUndefined();
     });
 
@@ -1051,6 +1653,82 @@ describe("GiteaClient", () => {
       const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
       await client.updateRepo({ owner: "o/r", repo: "r?", description: "d" });
       expect(lastCall(fetchMock).url).toBe("https://g/api/v1/repos/o%2Fr/r%3F");
+    });
+
+    it("forkRepository POSTs the fork request with name/organization", async () => {
+      const fork = {
+        id: 9, name: "fork", full_name: "org/fork", owner: { id: 3, login: "org" },
+        html_url: "https://g/org/fork", clone_url: "https://g/org/fork.git", ssh_url: "git@g:org/fork.git",
+      };
+      const fetchMock = stubFetch(buildResponse(fork, 202, "Accepted"));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      const result = await client.forkRepository({ owner: "o", repo: "r", name: "fork", organization: "org" });
+      const { url, init } = lastCall(fetchMock);
+      expect(url).toBe("https://g/api/v1/repos/o/r/forks");
+      expect(init.method).toBe("POST");
+      expect(JSON.parse(init.body as string)).toEqual({ name: "fork", organization: "org" });
+      expect(result).toEqual(fork);
+    });
+
+    it("forkRepository sends an empty body when no options are given", async () => {
+      const fetchMock = stubFetch(buildResponse({ id: 9, name: "r" }));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await client.forkRepository({ owner: "o", repo: "r" });
+      const { init } = lastCall(fetchMock);
+      expect(init.method).toBe("POST");
+      expect(JSON.parse(init.body as string)).toEqual({});
+    });
+
+    it("forkRepository falls back to the existing fork on 409 (user namespace)", async () => {
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce(buildResponse("fork already exists", 409, "Conflict"))
+        .mockResolvedValueOnce(buildResponse({ id: 7, login: "me" }))
+        .mockResolvedValueOnce(buildResponse({ id: 9, name: "r", full_name: "me/r" }));
+      vi.stubGlobal("fetch", fetchMock);
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      const result = await client.forkRepository({ owner: "o", repo: "r" });
+      expect(result).toEqual({ id: 9, name: "r", full_name: "me/r" });
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(fetchMock.mock.calls[0][0]).toBe("https://g/api/v1/repos/o/r/forks");
+      // No organization given → the fork lives under the authenticated user,
+      // resolved through GET /user before the deterministic GET.
+      expect(fetchMock.mock.calls[1][0]).toBe("https://g/api/v1/user");
+      expect(fetchMock.mock.calls[2][0]).toBe("https://g/api/v1/repos/me/r");
+    });
+
+    it("forkRepository also falls back on 422 (older Gitea conflict status)", async () => {
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce(buildResponse("fork already exists", 422, "Unprocessable Entity"))
+        .mockResolvedValueOnce(buildResponse({ id: 7, login: "me" }))
+        .mockResolvedValueOnce(buildResponse({ id: 9, name: "r", full_name: "me/r" }));
+      vi.stubGlobal("fetch", fetchMock);
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await expect(client.forkRepository({ owner: "o", repo: "r" })).resolves.toMatchObject({
+        full_name: "me/r",
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    });
+
+    it("forkRepository falls back under the organization without GET /user", async () => {
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce(buildResponse("conflict", 409, "Conflict"))
+        .mockResolvedValueOnce(buildResponse({ id: 9, name: "my-fork", full_name: "org/my-fork" }));
+      vi.stubGlobal("fetch", fetchMock);
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      const result = await client.forkRepository({
+        owner: "o", repo: "r", name: "my-fork", organization: "org",
+      });
+      expect(result).toEqual({ id: 9, name: "my-fork", full_name: "org/my-fork" });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(fetchMock.mock.calls[1][0]).toBe("https://g/api/v1/repos/org/my-fork");
+    });
+
+    it("forkRepository propagates non-conflict errors", async () => {
+      stubFetch(buildResponse("forbidden", 403, "Forbidden"));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await expect(client.forkRepository({ owner: "o", repo: "r" })).rejects.toThrow(
+        "Gitea API error (403): forbidden",
+      );
     });
   });
 
@@ -1285,6 +1963,41 @@ describe("GiteaClient", () => {
       expect(caught).toBeInstanceOf(GiteaApiError);
       expect((caught as GiteaApiError).status).toBe(401);
     });
+
+    it("an active candidate without a locked scheme falls back to schemes[0]", async () => {
+      const fetchMock = stubFetch(buildResponse({ id: 1 }));
+      const client = new GiteaClient({
+        baseUrl: "https://g",
+        // Active with no activeScheme locked in (e.g. restored state): the
+        // request must reuse the candidate's first scheme, not iterate.
+        candidates: [candidate({ status: "active", schemes: ["basic", "token"] })],
+      });
+      const issue = await client.getIssue("o", "r", 1);
+      expect(issue).toEqual({ id: 1 });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const headers = fetchMock.mock.calls[0][1].headers as Record<string, string>;
+      // schemes[0] is basic; a missing username falls back to oauth2.
+      expect(headers["Authorization"]).toBe(
+        `Basic ${Buffer.from("oauth2:sekrit").toString("base64")}`,
+      );
+    });
+
+    it("synthesizes a GiteaApiError(0) when the candidate list is exhausted before any attempt", async () => {
+      const fetchMock = stubFetch(buildResponse({ id: 1 }));
+      const client = new GiteaClient({
+        baseUrl: "https://g",
+        // Already-exhausted at construction: pickNextAttempt has nothing to
+        // try and no auth error was ever recorded, so the loop must still
+        // fail with a structured error instead of hanging or returning.
+        candidates: [candidate({ status: "exhausted" })],
+      });
+      await expect(client.getIssue("o", "r", 1)).rejects.toMatchObject({
+        name: "GiteaApiError",
+        status: 0,
+        body: "all credential candidates exhausted",
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
   });
 
   describe("wiki", () => {
@@ -1400,6 +2113,16 @@ describe("GiteaClient", () => {
       const revisions = await client.listWikiRevisions("o", "r", "Home", 2);
       const { url, init } = lastCall(fetchMock);
       expect(url).toBe("https://g/api/v1/repos/o/r/wiki/revisions/Home?page=2");
+      expect(init.method).toBe("GET");
+      expect(revisions).toEqual({ commits: [], count: 0 });
+    });
+
+    it("listWikiRevisions without pagination sends no query string", async () => {
+      const fetchMock = stubFetch(buildResponse({ commits: [], count: 0 }));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      const revisions = await client.listWikiRevisions("o", "r", "Home");
+      const { url, init } = lastCall(fetchMock);
+      expect(url).toBe("https://g/api/v1/repos/o/r/wiki/revisions/Home");
       expect(init.method).toBe("GET");
       expect(revisions).toEqual({ commits: [], count: 0 });
     });
@@ -1588,37 +2311,475 @@ describe("GiteaClient", () => {
     });
   });
 
-  describe("projects (placeholder)", () => {
-    it("listProjects returns an empty array", async () => {
+  describe("projects", () => {
+    it("listProjects GETs the repo projects endpoint with default branch state omitted", async () => {
+      const projects = [{ id: 1, title: "Board", state: "open" }];
+      const fetchMock = stubFetch(buildResponse(projects));
       const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
       const result = await client.listProjects({ owner: "o", repo: "r" });
-      expect(result).toEqual([]);
+      expect(result).toEqual(projects);
+      expect(lastCall(fetchMock).url).toBe("https://g/api/v1/repos/o/r/projects");
     });
 
-    it("listProjects makes no fetch call", async () => {
-      const fetchMock = vi.fn();
-      vi.stubGlobal("fetch", fetchMock);
+    it("listProjects passes state/page/limit as query parameters", async () => {
+      const fetchMock = stubFetch(buildResponse([]));
       const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
-      await client.listProjects({ owner: "o", repo: "r" });
+      await client.listProjects({ owner: "o", repo: "r", state: "closed", page: 2, limit: 50 });
+      expect(lastCall(fetchMock).url).toBe("https://g/api/v1/repos/o/r/projects?state=closed&page=2&limit=50");
+    });
+
+    it("listProjects propagates an API error", async () => {
+      stubFetch(buildResponse("forbidden", 403, "Forbidden"));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await expect(client.listProjects({ owner: "o", repo: "r" })).rejects.toThrow("Gitea API error (403)");
+    });
+
+    it("getProject GETs the project by id", async () => {
+      const project = { id: 7, title: "Roadmap", state: "open", num_issues: 3, num_open_issues: 2 };
+      const fetchMock = stubFetch(buildResponse(project));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      const result = await client.getProject({ owner: "o", repo: "r", id: 7 });
+      expect(result).toEqual(project);
+      expect(lastCall(fetchMock).url).toBe("https://g/api/v1/repos/o/r/projects/7");
+    });
+
+    it("getProject throws GiteaApiError with the API's status when the project is missing", async () => {
+      stubFetch(buildResponse("project not found", 404, "Not Found"));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await expect(client.getProject({ owner: "o", repo: "r", id: 99 })).rejects.toBeInstanceOf(GiteaApiError);
+      await expect(client.getProject({ owner: "o", repo: "r", id: 99 })).rejects.toThrow(
+        "Gitea API error (404): project not found",
+      );
+    });
+  });
+
+  describe("getFileContents", () => {
+    it("GETs the contents endpoint for a file and decodes the base64 body", async () => {
+      const fetchMock = stubFetch(
+        buildResponse({
+          name: "README.md",
+          path: "README.md",
+          sha: "abc",
+          type: "file",
+          size: 11,
+          encoding: "base64",
+          content: Buffer.from("hello world", "utf-8").toString("base64"),
+          html_url: "https://g/o/r/src/README.md",
+          download_url: "https://g/o/r/raw/branch/main/README.md",
+        }),
+      );
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      const result = await client.getFileContents({ owner: "o", repo: "r", filepath: "README.md" });
+      expect(Array.isArray(result)).toBe(false);
+      const entry = result as { content: string; encoding?: string };
+      expect(entry.content).toBe("hello world");
+      expect(entry.encoding).toBeUndefined();
+      expect(lastCall(fetchMock).url).toBe("https://g/api/v1/repos/o/r/contents/README.md");
+    });
+
+    it("encodes each path segment separately so nested paths keep literal slashes", async () => {
+      const fetchMock = stubFetch(buildResponse([]));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await client.getFileContents({ owner: "o", repo: "r", filepath: "src/deep dir/mod ule.ts" });
+      expect(lastCall(fetchMock).url).toBe(
+        "https://g/api/v1/repos/o/r/contents/src/deep%20dir/mod%20ule.ts",
+      );
+    });
+
+    it("passes ref as a query parameter", async () => {
+      const fetchMock = stubFetch(
+        buildResponse({
+          name: "a.ts", path: "a.ts", sha: "s", type: "file", size: 1,
+          encoding: "base64", content: Buffer.from("x", "utf-8").toString("base64"),
+        }),
+      );
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await client.getFileContents({ owner: "o", repo: "r", filepath: "a.ts", ref: "release/v1" });
+      expect(lastCall(fetchMock).url).toBe("https://g/api/v1/repos/o/r/contents/a.ts?ref=release%2Fv1");
+    });
+
+    it("returns a directory listing array untouched (no content to decode)", async () => {
+      stubFetch(
+        buildResponse([
+          { name: "src", path: "src", sha: "d", type: "dir", size: 0 },
+          { name: "main.go", path: "main.go", sha: "f", type: "file", size: 12 },
+        ]),
+      );
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      const result = await client.getFileContents({ owner: "o", repo: "r", filepath: "" });
+      expect(Array.isArray(result)).toBe(true);
+      expect((result as unknown[]).length).toBe(2);
+    });
+
+    it("keeps symlink target and submodule url fields as-is", async () => {
+      stubFetch(
+        buildResponse({ name: "link", path: "link", sha: "l", type: "symlink", size: 4, target: "real.md" }),
+      );
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      const entry = (await client.getFileContents({ owner: "o", repo: "r", filepath: "link" })) as {
+        type: string;
+        target?: string;
+      };
+      expect(entry.type).toBe("symlink");
+      expect(entry.target).toBe("real.md");
+    });
+
+    it("propagates a 404 for a missing path", async () => {
+      stubFetch(buildResponse("no such path", 404, "Not Found"));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await expect(
+        client.getFileContents({ owner: "o", repo: "r", filepath: "nope.txt" }),
+      ).rejects.toThrow("Gitea API error (404): no such path");
+    });
+  });
+
+  describe("searchCode", () => {
+    it("GETs the repo-scoped code search endpoint with the query", async () => {
+      const results = {
+        total_count: 1,
+        incomplete_results: false,
+        items: [{ name: "server.ts", path: "src/server.ts", language: "TypeScript" }],
+      };
+      const fetchMock = stubFetch(buildResponse(results));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      const result = await client.searchCode({ owner: "o", repo: "r", q: "registerTool" });
+      expect(result).toEqual(results);
+      expect(lastCall(fetchMock).url).toBe(
+        "https://g/api/v1/repos/o/r/code/search?q=registerTool",
+      );
+    });
+
+    it("passes ref/page/limit as query parameters", async () => {
+      const fetchMock = stubFetch(buildResponse({ total_count: 0, items: [] }));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await client.searchCode({ owner: "o", repo: "r", q: "a b", ref: "dev", page: 2, limit: 25 });
+      expect(lastCall(fetchMock).url).toBe(
+        "https://g/api/v1/repos/o/r/code/search?q=a+b&ref=dev&page=2&limit=25",
+      );
+    });
+
+    it("propagates the API error when the server lacks code search (< 29.0)", async () => {
+      stubFetch(buildResponse("not found", 404, "Not Found"));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await expect(client.searchCode({ owner: "o", repo: "r", q: "x" })).rejects.toThrow(
+        "Gitea API error (404): not found",
+      );
+    });
+  });
+
+  describe("cherryPickCommit / revertCommit", () => {
+    it("POSTs the cherry-pick endpoint with the CherryPickOptions body", async () => {
+      const fetchMock = stubFetch(buildResponse({ commit: { sha: "new" } }, 201, "Created"));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      const result = await client.cherryPickCommit({
+        owner: "o",
+        repo: "r",
+        sha: "abc123",
+        branch: "release",
+        new_branch: "backport",
+        message: "Backport",
+        dry_run: false,
+        signoff: true,
+      });
+      expect(result).toEqual({ commit: { sha: "new" } });
+      const { url, init } = lastCall(fetchMock);
+      expect(url).toBe("https://g/api/v1/repos/o/r/commits/abc123/cherry-pick");
+      expect(init.method).toBe("POST");
+      expect(JSON.parse(String(init.body))).toEqual({
+        branch: "release",
+        new_branch: "backport",
+        message: "Backport",
+        dry_run: false,
+        force_push: undefined,
+        signoff: true,
+        author: undefined,
+        committer: undefined,
+        dates: undefined,
+      });
+    });
+
+    it("POSTs the revert endpoint with the same options shape", async () => {
+      const fetchMock = stubFetch(buildResponse({ commit: { sha: "rv" } }, 201, "Created"));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await client.revertCommit({ owner: "o", repo: "r", sha: "def456", message: "Revert!" });
+      const { url, init } = lastCall(fetchMock);
+      expect(url).toBe("https://g/api/v1/repos/o/r/commits/def456/revert");
+      expect(init.method).toBe("POST");
+      expect(JSON.parse(String(init.body)).message).toBe("Revert!");
+    });
+
+    it("percent-encodes the sha path segment", async () => {
+      const fetchMock = stubFetch(buildResponse({}, 204, "No Content"));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await client.cherryPickCommit({ owner: "o", repo: "r", sha: "aa bb" });
+      expect(lastCall(fetchMock).url).toBe("https://g/api/v1/repos/o/r/commits/aa%20bb/cherry-pick");
+    });
+
+    it("propagates a conflict when the pick cannot apply", async () => {
+      stubFetch(buildResponse("conflict", 409, "Conflict"));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await expect(
+        client.revertCommit({ owner: "o", repo: "r", sha: "def456" }),
+      ).rejects.toThrow("Gitea API error (409): conflict");
+    });
+  });
+
+  describe("listMergeQueue", () => {
+    it("GETs the pull request's merge queue entry", async () => {
+      const entry = {
+        pull_request_index: 5,
+        base_branch: "main",
+        state: "awaiting_checks",
+        position: 2,
+        enqueued_at: "2026-01-01T00:00:00Z",
+        merge_group_head_sha: "",
+        merge_group_head_ref: "",
+      };
+      const fetchMock = stubFetch(buildResponse(entry));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      const result = await client.listMergeQueue({ owner: "o", repo: "r", index: 5 });
+      expect(result).toEqual(entry);
+      expect(lastCall(fetchMock).url).toBe("https://g/api/v1/repos/o/r/pulls/5/merge-queue");
+    });
+
+    it("propagates a 404 when merge queues are disabled for the repo", async () => {
+      stubFetch(buildResponse("no merge queue", 404, "Not Found"));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await expect(client.listMergeQueue({ owner: "o", repo: "r", index: 5 })).rejects.toThrow(
+        "Gitea API error (404): no merge queue",
+      );
+    });
+  });
+
+  describe("URL path traversal guard (audit M17-F2)", () => {
+    const dotSegmentError = /'\.' and '\.\.' URL path segments/;
+
+    it("rejects a '..' filepath before any fetch", async () => {
+      const fetchMock = stubFetch(buildResponse({}));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await expect(client.getFileContents({ owner: "o", repo: "r", filepath: ".." })).rejects.toThrow(
+        PathTraversalError,
+      );
+      await expect(
+        client.getFileContents({ owner: "o", repo: "r", filepath: "../other/repo/file" }),
+      ).rejects.toThrow(dotSegmentError);
+      await expect(
+        client.getFileContents({ owner: "o", repo: "r", filepath: "docs/../.." }),
+      ).rejects.toThrow(dotSegmentError);
       expect(fetchMock).not.toHaveBeenCalled();
     });
 
-    it("getProject throws GiteaApiError with status 404", async () => {
+    it("rejects percent-encoded dot filepaths with the same message as raw '..'", async () => {
+      const fetchMock = stubFetch(buildResponse({}));
       const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
-      await expect(client.getProject({ owner: "o", repo: "r", id: 1 })).rejects.toThrow(
-        "Gitea API error (404)",
-      );
-      await expect(client.getProject({ owner: "o", repo: "r", id: 1 })).rejects.toBeInstanceOf(
-        GiteaApiError,
-      );
-    });
-
-    it("getProject makes no fetch call", async () => {
-      const fetchMock = vi.fn();
-      vi.stubGlobal("fetch", fetchMock);
-      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
-      await expect(client.getProject({ owner: "o", repo: "r", id: 1 })).rejects.toThrow();
+      const variants = ["..", "%2e%2e", "%2E%2E", "%2e.", ".%2E", "%252e%252e"];
+      const messages: string[] = [];
+      for (const filepath of variants) {
+        const err = await client.getFileContents({ owner: "o", repo: "r", filepath }).then(
+          () => null,
+          (caught: unknown) => caught,
+        );
+        expect(err).toBeInstanceOf(PathTraversalError);
+        messages.push((err as Error).message);
+      }
+      expect(new Set(messages).size).toBe(1);
+      expect(messages[0]).toMatch(dotSegmentError);
       expect(fetchMock).not.toHaveBeenCalled();
     });
+
+    it("rejects '..' in owner, repo, branch, tag, topic, wiki page, and sha", async () => {
+      const fetchMock = stubFetch(buildResponse({}));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await expect(client.getIssue("..", "r", 1)).rejects.toThrow(dotSegmentError);
+      await expect(client.getIssue("o", "..", 1)).rejects.toThrow(dotSegmentError);
+      await expect(client.getBranch("o", "r", "..")).rejects.toThrow(dotSegmentError);
+      await expect(client.deleteBranch("o", "r", "%2e%2e")).rejects.toThrow(dotSegmentError);
+      await expect(client.getReleaseByTag("o", "r", "..")).rejects.toThrow(dotSegmentError);
+      await expect(client.addTopic("o", "r", "..")).rejects.toThrow(dotSegmentError);
+      await expect(client.getWikiPage("o", "r", "..")).rejects.toThrow(dotSegmentError);
+      await expect(client.cherryPickCommit({ owner: "o", repo: "r", sha: ".." })).rejects.toThrow(
+        dotSegmentError,
+      );
+      await expect(
+        client.compareCommits({ owner: "o", repo: "r", base: "..", head: "main" }),
+      ).rejects.toThrow(dotSegmentError);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it("still resolves legitimate dotted names", async () => {
+      const fetchMock = stubFetch(buildResponse([]));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await client.getFileContents({ owner: "o", repo: "r", filepath: ".gitignore" });
+      await client.getFileContents({ owner: "o", repo: "r", filepath: "src/foo..bar.ts" });
+      await client.getBranch("o", "r", "release/1.0");
+      const [firstUrl, secondUrl, thirdUrl] = fetchMock.mock.calls.map((call) => call[0] as string);
+      expect(firstUrl).toBe("https://g/api/v1/repos/o/r/contents/.gitignore");
+      expect(secondUrl).toBe("https://g/api/v1/repos/o/r/contents/src/foo..bar.ts");
+      expect(thirdUrl).toBe("https://g/api/v1/repos/o/r/branches/release%2F1.0");
+    });
+
+    it("rejects the report's contents-endpoint escape chain before any fetch", async () => {
+      const fetchMock = stubFetch(buildResponse({}));
+      const client = new GiteaClient({ baseUrl: "https://g", token: "t" });
+      await expect(
+        client.getFileContents({
+          owner: "o",
+          repo: "r",
+          filepath: "../../../../latest/meta-data/iam/security-credentials",
+        }),
+      ).rejects.toThrow(PathTraversalError);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it("keeps an undecodable segment as-is instead of treating it as a dot segment", () => {
+      // "100%" fails decodeURIComponent outright (dangling %) — the decode
+      // loop must stop and keep the raw value. "1%25" decodes once to "1%"
+      // and only then becomes undecodable, proving the break fires mid-loop.
+      expect(decodeUrlPathSegment("100%")).toBe("100%");
+      expect(decodeUrlPathSegment("1%25")).toBe("1%");
+      // The kept value is therefore never mistaken for a dot segment and is
+      // percent-encoded like any other literal input.
+      expect(() => encodePathSegment("100%", "ref")).not.toThrow();
+      expect(encodePathSegment("100%", "ref")).toBe("100%25");
+    });
+
+    describe("assertApiPathHasNoDotSegments (doRequest backstop)", () => {
+      it("accepts plain routes and keeps the query string opaque", () => {
+        expect(() => assertApiPathHasNoDotSegments("/repos/o/r/contents/a/b")).not.toThrow();
+        expect(() => assertApiPathHasNoDotSegments("/repos/o/r?ref=..")).not.toThrow();
+        expect(() => assertApiPathHasNoDotSegments("/version")).not.toThrow();
+      });
+
+      it("rejects raw and encoded dot segments anywhere in the route", () => {
+        const paths = [
+          "/repos/../r/issues",
+          "/api/x/./y",
+          "/repos/o/r/branches/%2e%2e",
+          "/repos/o/r/branches/%2E%2E",
+          "/a/%2e./b",
+          "/a/.%2E/b",
+          "/x/%252e%252e/y",
+        ];
+        for (const route of paths) {
+          expect(() => assertApiPathHasNoDotSegments(route)).toThrow(PathTraversalError);
+        }
+      });
+    });
+
+    describe("assertApiUrlWithinBase (post-URL defense in depth)", () => {
+      it("accepts URLs under the API base, including a baseUrl subpath", () => {
+        expect(() =>
+          assertApiUrlWithinBase(new URL("https://g/api/v1/repos/o/r"), "https://g"),
+        ).not.toThrow();
+        expect(() =>
+          assertApiUrlWithinBase(new URL("https://g/gitea/api/v1/repos/o/r"), "https://g/gitea"),
+        ).not.toThrow();
+      });
+
+      it("rejects a normalized URL that escaped the API base", () => {
+        // new URL() collapses dot segments; the backstop guards the /api/v1
+        // boundary. Four '..' segments stay inside the base (the pathname
+        // check passes — dot-segment rejection is what blocks that request),
+        // a fifth escapes it and is rejected here.
+        const withinBase = new URL("https://g/api/v1/repos/o/r/contents/../../../../latest/meta-data");
+        expect(withinBase.pathname).toBe("/api/v1/latest/meta-data");
+        expect(() => assertApiUrlWithinBase(withinBase, "https://g")).not.toThrow();
+        const escaped = new URL(
+          // /api/v1/repos/o/r/contents is six segments deep — six '..' land on the host root
+          `https://g/api/v1/repos/o/r/contents/${"../".repeat(6)}latest/meta-data`,
+        );
+        expect(escaped.pathname).toBe("/latest/meta-data");
+        expect(() => assertApiUrlWithinBase(escaped, "https://g")).toThrow(PathTraversalError);
+        expect(() =>
+          assertApiUrlWithinBase(new URL("https://g/api/v1/repos"), "https://g/gitea"),
+        ).toThrow(PathTraversalError);
+      });
+    });
+  });
+});
+
+describe("GiteaClient response body caps (audit F5)", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  /** A real `Response` (streaming `body`) built from text chunks. */
+  function streamResponse(chunks: string[], status = 200, statusText = "OK"): Response {
+    const encoder = new TextEncoder();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(encoder.encode(chunk));
+        controller.close();
+      },
+    });
+    return new Response(body, { status, statusText });
+  }
+
+  it("rejects a success body over the 10 MiB cap with a fixed message (streamed body)", async () => {
+    const overCap = "x".repeat(10 * 1024 * 1024 + 1);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(overCap)));
+    const client = new GiteaClient({ baseUrl: "https://g.example", token: "t" });
+    await expect(client.listMyRepos()).rejects.toThrow(
+      "Gitea API response too large: the body exceeds the 10485760 byte cap (status 200).",
+    );
+  });
+
+  it("replaces an error body over the 64 KiB cap with the fixed placeholder (streamed body)", async () => {
+    const overCap = "y".repeat(64 * 1024 + 1);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
+      streamResponse([overCap], 500, "Internal Server Error"),
+    ));
+    const client = new GiteaClient({ baseUrl: "https://g.example", token: "t" });
+    const err = (await client.listMyRepos().catch((e: unknown) => e)) as GiteaApiError;
+    expect(err).toBeInstanceOf(GiteaApiError);
+    expect(err.status).toBe(500);
+    expect(err.message).toContain("Gitea API error (500)");
+    expect(err.message).toContain("(error body omitted: over the 64 KiB error-body cap)");
+    expect(err.message).not.toContain("yyyyy");
+  });
+
+  it("keeps an error body of exactly the 64 KiB cap verbatim", async () => {
+    const atCap = "e".repeat(64 * 1024);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
+      streamResponse([atCap], 503, "Service Unavailable"),
+    ));
+    const client = new GiteaClient({ baseUrl: "https://g.example", token: "t" });
+    const err = (await client.listMyRepos().catch((e: unknown) => e)) as GiteaApiError;
+    expect(err).toBeInstanceOf(GiteaApiError);
+    expect(err.status).toBe(503);
+    expect(err.body).toBe(atCap);
+  });
+
+  it("keeps a small error body verbatim through the streaming path", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
+      streamResponse(["repo ", "not found"], 404, "Not Found"),
+    ));
+    const client = new GiteaClient({ baseUrl: "https://g.example", token: "t" });
+    await expect(client.listMyRepos()).rejects.toThrow("Gitea API error (404): repo not found");
+  });
+
+  it("caps bodies read through the text() fallback (mock responses without a stream body)", async () => {
+    const overCap = "z".repeat(10 * 1024 * 1024 + 1);
+    stubFetch(buildResponse(overCap));
+    const client = new GiteaClient({ baseUrl: "https://g.example", token: "t" });
+    await expect(client.listMyRepos()).rejects.toThrow(/body exceeds the 10485760 byte cap/);
+  });
+
+  it("caps error bodies read through the text() fallback (mock responses without a stream body)", async () => {
+    stubFetch(buildResponse("e".repeat(64 * 1024 + 1), 503, "Service Unavailable"));
+    const client = new GiteaClient({ baseUrl: "https://g.example", token: "t" });
+    const err = (await client.listMyRepos().catch((e: unknown) => e)) as GiteaApiError;
+    expect(err).toBeInstanceOf(GiteaApiError);
+    expect(err.status).toBe(503);
+    expect(err.message).toContain("(error body omitted: over the 64 KiB error-body cap)");
+    expect(err.body).not.toContain("eeeee");
+  });
+
+  it("admits a streaming success body just under the cap", async () => {
+    const underCap = "[]".padEnd(10 * 1024 * 1024, " ");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(underCap)));
+    const client = new GiteaClient({ baseUrl: "https://g.example", token: "t" });
+    await expect(client.listMyRepos()).resolves.toEqual([]);
   });
 });

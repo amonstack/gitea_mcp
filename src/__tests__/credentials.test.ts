@@ -75,6 +75,36 @@ describe("credentials — buildAuthHeader", () => {
     buildAuthHeader(c, "token");
     expect({ ...c }).toEqual(snapshot);
   });
+
+  it("rejects a secret with CR/LF/NUL instead of building the header (audit F7)", () => {
+    for (const secret of ["abc\r123", "abc\n123", "abc\r\n123", "abc\x00123"]) {
+      const c = makeCandidate({ secret });
+      for (const scheme of ["token", "bearer", "basic"] as const) {
+        expect(() => buildAuthHeader(c, scheme)).toThrow(/CR\/LF\/NUL control characters/);
+      }
+    }
+  });
+
+  it("the CR/LF/NUL rejection message never contains the secret (audit F7)", () => {
+    const secret = "super-secret-token-value\r";
+    const c = makeCandidate({ secret });
+    let message = "";
+    try {
+      buildAuthHeader(c, "token");
+    } catch (err) {
+      message = (err as Error).message;
+    }
+    expect(message).toContain("CR/LF/NUL");
+    expect(message).not.toContain("super-secret-token-value");
+  });
+
+  it("rejects a basic-scheme username with CR/LF/NUL (audit F7)", () => {
+    const c = makeCandidate({ username: "ali\rce", secret: "pw" });
+    expect(() => buildAuthHeader(c, "basic")).toThrow(/username contains CR\/LF\/NUL/);
+    // A clean username with a clean secret still builds the header.
+    expect(() => buildAuthHeader(makeCandidate({ username: "alice", secret: "pw" }), "basic"))
+      .not.toThrow();
+  });
 });
 
 describe("credentials — pickNextAttempt", () => {

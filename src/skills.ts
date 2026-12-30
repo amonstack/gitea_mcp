@@ -94,11 +94,14 @@ export function supportedTools(): string[] {
 
 /** Look up a tool, throwing a helpful error listing every supported tool. */
 export function resolveTool(name: string): ToolTarget {
-  const target = TOOL_REGISTRY[name];
-  if (!target) {
+  // Object.hasOwn — a plain `TOOL_REGISTRY[name]` lookup walks the prototype
+  // chain, so `--tool constructor` / `--tool toString` surfaced inherited
+  // Object members as (broken) tool targets instead of the unsupported-tool
+  // error.
+  if (!Object.hasOwn(TOOL_REGISTRY, name)) {
     throw new Error(`Unsupported tool: ${name}\nSupported tools: ${supportedTools().join(", ")}`);
   }
-  return target;
+  return TOOL_REGISTRY[name];
 }
 
 /** Absolute path to the directory of bundled skills shipped inside dist/. */
@@ -150,8 +153,17 @@ export function parseInitArgs(argv: string[]): InitOptions {
   return opts;
 }
 
-/** Recursively copy a directory tree (no experimental fs.cp dependency). */
-async function copyTree(src: string, dest: string): Promise<void> {
+/** Recursively copy a directory tree (no experimental fs.cp dependency).
+ *  Returns whether `dest` already existed before the copy, so the caller can
+ *  surface the overwrite to the user instead of replacing files silently. */
+async function copyTree(src: string, dest: string): Promise<boolean> {
+  let existed = false;
+  try {
+    await access(dest);
+    existed = true;
+  } catch {
+    // fresh destination — nothing to overwrite
+  }
   await mkdir(dest, { recursive: true });
   const entries = await readdir(src, { withFileTypes: true });
   for (const entry of entries) {
@@ -163,16 +175,31 @@ async function copyTree(src: string, dest: string): Promise<void> {
       await copyFile(from, to);
     }
   }
+  return existed;
+}
+
+/**
+ * Which skills an install run copied, and which of those replaced a skill
+ * directory that already existed at the destination.
+ */
+export interface InstallResult {
+  /** Names of the installed skills (readdir order of `srcDir`). */
+  installed: string[];
+  /** Subset of `installed` whose destination directory already existed and had
+   *  its bundled files overwritten by this run (the caller surfaces this). */
+  overwritten: string[];
 }
 
 /**
  * Copy every skill (each subdirectory of `srcDir` containing a SKILL.md) into
- * `<destRoot>/<skill-name>/`, recursing into nested folders. Returns the names
- * of the skills installed. Throws if `srcDir` cannot be read or holds no skill.
+ * `<destRoot>/<skill-name>/`, recursing into nested folders. Returns which
+ * skills were installed and which of them overwrote an existing skill
+ * directory — the CLI layer turns `overwritten` into a user-visible warning.
+ * Throws if `srcDir` cannot be read or holds no skill.
  * Extracted from `runInitCommand` so the copy loop (and its error branches) can
  * be exercised against a crafted temp tree without mocking the filesystem.
  */
-export async function installSkills(srcDir: string, destRoot: string): Promise<string[]> {
+export async function installSkills(srcDir: string, destRoot: string): Promise<InstallResult> {
   let entries;
   try {
     entries = await readdir(srcDir, { withFileTypes: true });
@@ -183,6 +210,7 @@ export async function installSkills(srcDir: string, destRoot: string): Promise<s
   }
 
   const installed: string[] = [];
+  const overwritten: string[] = [];
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
     const srcSkill = join(srcDir, entry.name);
@@ -191,14 +219,16 @@ export async function installSkills(srcDir: string, destRoot: string): Promise<s
     } catch {
       continue; // not a skill directory — skip
     }
-    await copyTree(srcSkill, join(destRoot, entry.name));
+    if (await copyTree(srcSkill, join(destRoot, entry.name))) {
+      overwritten.push(entry.name);
+    }
     installed.push(entry.name);
   }
 
   if (installed.length === 0) {
     throw new Error(`No skills found to install under ${srcDir}.`);
   }
-  return installed;
+  return { installed, overwritten };
 }
 
 /**
@@ -216,8 +246,11 @@ export async function runInitCommand(argv: string[]): Promise<void> {
   const target = resolveTool(opts.tool);
   const destRoot = resolveInstallDir(opts);
 
-  const installed = await installSkills(bundledSkillsDir(), destRoot);
+  const { installed, overwritten } = await installSkills(bundledSkillsDir(), destRoot);
 
+  for (const name of overwritten) {
+    process.stdout.write(`Warning: overwriting existing skill directory: ${name}\n`);
+  }
   process.stdout.write(
     `Installed ${installed.length} gitea-mcp skill(s) for ${target.label} -> ${destRoot}\n`,
   );

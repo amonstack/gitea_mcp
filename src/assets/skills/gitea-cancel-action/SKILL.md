@@ -14,6 +14,8 @@ Cancel one active Actions workflow run. PARTIALLY DESTRUCTIVE. Tools: `get_actio
 ## Prerequisites
 - Resolve `owner`+`repo`: pass explicitly, else `GITEA_DEFAULT_OWNER`/`GITEA_DEFAULT_REPO`, else `resolve_repo` (gitea-resolve-repo).
 - Cancellation kills in-progress jobs; partial results and logs are NOT preserved. Always confirm the runId and the user's intent BEFORE calling `cancel_action_run`.
+- If the user wants the run GONE (not just stopped): `delete_workflow_run` (Gitea 1.25.0+) removes the run, its jobs, and its logs IRREVERSIBLY — confirm explicitly, and prefer cancel for runs that may still be needed. On older servers it answers with an isError gate message; completed runs cannot be removed there, so say so and keep the run.
+- Check `gitea_status` → `serverVersion` first when a version-gated tool is involved; gate messages name the required minimum and the fallback.
 
 ## Flow
 1. CHECK STATUS: `get_action_run({ runId })` — verify the run is still ACTIVE (status is one of: queued, waiting, in_progress, running, pending). If the run has already completed (status is success, failure, cancelled, or skipped), STOP — cancelling a finished run returns an error.
