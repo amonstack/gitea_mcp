@@ -13,10 +13,17 @@ supplies instance, owner/repo, and a credential in a single variable, sitting be
 `GITEA_BASE_URL` / `GITEA_DEFAULT_OWNER` / `GITEA_DEFAULT_REPO` overrides and above git
 discovery; `GITEA_TOKEN` is one auth candidate, tried after the repo-URL userinfo and a
 `.git/config [gitea]` token, before git's credential machinery (`git credential fill`).
-The remote is chosen `upstream` first, then `origin`. If the cwd has no git remote and
+The remote is chosen `upstream` first, then `origin`. `GITEA_TOKEN` and a bare
+`.git/config [gitea]` token are **host-bound**: they apply only to the host the server
+was bound to at startup (`GITEA_BASE_URL` / `GITEA_REPO_URL` / the first git remote) —
+a runtime `base_url` switch to a different host keeps only the host-scoped credentials
+(a URL-scoped `[gitea "<url>"]` section, `GITEA_REPO_URL`, `git credential fill`).
+If the cwd has no git remote and
 neither `GITEA_BASE_URL` nor `GITEA_REPO_URL` is set, the server starts in an
 **unconfigured** state — tools/list is available but
-business tools return a `NotConfiguredError`. Use the **configure_gitea** tool to set
+business tools return a `NotConfiguredError`, and no host is bound, so a later
+**configure_gitea** call will not pick up `GITEA_TOKEN` or a bare `[gitea]` token.
+Use the **configure_gitea** tool to set
 the connection at runtime, or the **gitea-configure** skill for guided setup.
 
 ## Resolve owner/repo FIRST (most common failure)
@@ -56,9 +63,11 @@ comment id is required.
 from the machine running gitea-mcp and upload it as multipart/form-data. Confirm
 with the user before uploading any file. Upload sources are confined: the path
 must resolve inside the server's working directory (or `GITEA_UPLOAD_ROOT`),
-pass a filename-extension allow-list (text, documents, images, archives,
-patches), avoid sensitive locations (`.git`, `.env*`, credentials, keys), and
-stay under a 50 MiB cap. Optional `name` overrides the stored
+pass a filename-extension allow-list (plain text, documents, images, archives,
+patches — structured configs like .json/.yml/.yaml/.xml are rejected), avoid
+sensitive locations (`.git`, `.env*`, credentials, keys) and credential-named
+files (`*credential*`, `*service-account*`, `*secret*`, `*token*`, `hosts.yml`,
+`settings.xml`, `auth.json`), and stay under a 50 MiB cap. Optional `name` overrides the stored
 filename (default: the file's basename). Attachments are identified by
 `attachment_id` from `list_issue_attachments`; `edit_issue_attachment` only
 renames, `delete_issue_attachment` is IRREVERSIBLE. Instances can disable
@@ -70,6 +79,23 @@ List endpoints are 1-based: `page` starts at 1, `limit` max 100. To fetch everyt
 page forward until a page returns fewer than `limit` items (or an empty page). Do not
 assume one page is complete.
 
+## Server version and capability gating
+
+Some tools require a minimum Gitea server version (the server keeps a version gate
+per tool). When the connected instance is older, the tool does NOT hit the API
+blindly — it returns an `isError` text message naming the required minimum version,
+the version the server reported, what the capability needs, and a concrete
+alternative.
+
+Before relying on a newer capability (review-comment threads, project boards,
+merge queue, code search, cherry-pick/revert, job-level Actions detail), call
+**gitea_status** once and read its `serverVersion` field, then pick tools that fit
+that version — or tell the user what the instance is missing instead of failing
+mid-workflow. When `serverVersion` is null the version is unknown: the gate steps
+aside and the server's real API response is authoritative, so treat an unexpected
+404/405 on a documented endpoint as "this instance is too old", not as a wrong
+owner/repo or a wrong call.
+
 ## Destructive operations — confirm before running
 
 These are irreversible on most Gitea instances (no trash/recycle):
@@ -78,6 +104,7 @@ These are irreversible on most Gitea instances (no trash/recycle):
 - `delete_issue_attachment`
 - `clear_issue_labels`, `replace_issue_labels` (replaces the ENTIRE label set)
 - `replace_topics` (replaces the ENTIRE topic set; pass `[]` to clear all topics)
+- `delete_branch` (IRREVERSIBLE unless the branch is merged; confirm the branch name — the default and protected branches are rejected)
 - `merge_pull_request` (IRREVERSIBLE — merging is final; confirm the index and strategy)
 
 Confirm the target id/index and scope with the user before calling. For labels,
@@ -98,6 +125,13 @@ operations (create/update/merge, commits, files, merge-check) use the
 - Merge: `merge_pull_request` is IRREVERSIBLE. Check `is_pull_merged` first, confirm
   `mergeable: true` via `get_pull_request`, and get explicit user approval before
   choosing a `Do` strategy (merge / squash / rebase / rebase-merge).
+- Reviews: submit a verdict with `create_pull_review` — `event: "APPROVE"`,
+  `"REQUEST_CHANGES"`, or `"COMMENT"` — plus an optional summary `body`. Line
+  comments need the exact `path` from `list_pull_files` and a line number inside
+  the diff (a line the PR adds or removes; `side: "old"` anchors removed lines).
+  Gitea spells approval `APPROVED` on the wire, so submitted approvals show
+  `state: "APPROVED"` in `list_pull_reviews` / `get_pull_review`. Approvals are
+  visible to everyone — confirm the event with the user first.
 
 ## Wiki pages
 

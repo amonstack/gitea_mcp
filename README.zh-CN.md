@@ -17,7 +17,7 @@
 
 `gitea-mcp` 是一个 [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) 服务端，将 Gitea 仓库操作暴露为 MCP 工具。连接到 MCP 客户端（Claude Desktop、opencode、Cursor 等）后，AI 助手即可通过自然语言在 Gitea 实例上创建、查询、更新和删除议题、标签、里程碑、评论、合并请求、Release、Actions 运行与 Wiki 页面。
 
-服务端通过 stdio 通信，封装了 [Gitea REST API (`/api/v1`)](https://docs.gitea.com/api/1.22/)。同时支持 **GitLab**（gitlab.com 与自建实例）作为第二平台——见 [GitLab 支持](#gitlab-支持)。
+服务端通过 stdio 通信，封装了 [Gitea REST API (`/api/v1`)](https://docs.gitea.com/api/)。同时支持 **GitLab**（gitlab.com 与自建实例）作为第二平台——见 [GitLab 支持](#gitlab-支持)。
 
 ## 功能特性
 
@@ -89,15 +89,15 @@ node dist/cli.js
 | 变量 | 必填 | 说明 |
 |------|:----:|------|
 | `GITEA_BASE_URL` | 否 | Gitea 实例地址（如 `https://gitea.example.com`）。未设置时从项目 git 远程地址自动推导。 |
-| `GITEA_TOKEN` | 否 | Gitea API 访问令牌。是多个认证候选之一；排在 `GITEA_REPO_URL` userinfo 与 `.git/config [gitea]` 令牌之后、git 凭据机制之前（见[令牌发现](#令牌发现)）。 |
+| `GITEA_TOKEN` | 否 | Gitea API 访问令牌。是多个认证候选之一；排在 `GITEA_REPO_URL` userinfo 与 `.git/config [gitea]` 令牌之后、git 凭据机制之前（见[令牌发现](#令牌发现)）。与 host 绑定：只作用于启动时解析出的实例 host——运行时用 `configure_gitea` 切到其他 host 后会被丢弃，切回后恢复。 |
 | `GITEA_REPO_URL` | 否 | 一个自包含的带凭据克隆地址——`https://<user>:<token>@<host>[:<port>]/<owner>/<repo>.git`——用单个变量同时提供实例地址、默认 owner/repo 和一个认证候选。各部分分别位于其显式覆盖变量（`GITEA_BASE_URL`、`GITEA_DEFAULT_OWNER`、`GITEA_DEFAULT_REPO`）之下、git 远程之上；纯内存解析，git 不可用时同样生效，内嵌密钥绝不会出现在任何输出中。 |
 | `GITEA_DEFAULT_OWNER` | 否 | 默认仓库所有者，免去每次传入 `owner` 参数 |
 | `GITEA_DEFAULT_REPO` | 否 | 默认仓库名称，免去每次传入 `repo` 参数 |
 | `GITEA_UPLOAD_ROOT` | 否 | 附件上传（`create_issue_attachment` / `create_issue_comment_attachment`）允许读取的根目录。默认为服务器工作目录；解析后的路径必须位于该根目录内。 |
 | `MCP_PLATFORM` | 否 | 当前服务进程服务的平台：`gitea`（默认）或 `gitlab`。设置后优先于 [GitLab 支持](#gitlab-支持)中描述的自动判定。 |
 | `MCP_TOOL_ALLOWLIST` | 否 | 服务器允许暴露的工具名列表，逗号分隔的 `snake_case` 名称（条目去除首尾空白后精确匹配）。未设置或为空时所有工具可用；条目在当前平台上没有对应工具时启动即报 `Fatal error` 退出。 |
-| `GITLAB_BASE_URL` | 否 | GitLab 实例地址（如 `https://gitlab.example.com`）。未设置时从项目 git 远程地址自动推导；其存在（且无 `GITEA_*` 连接变量）会选定 GitLab 模式。 |
-| `GITLAB_TOKEN` | 否 | GitLab API 访问令牌。是多个认证候选之一；排在 `GITLAB_REPO_URL` userinfo 与 `.git/config [gitlab]` 令牌之后、git 凭据机制之前。始终以 `Authorization: Bearer <token>` 头发送。 |
+| `GITLAB_BASE_URL` | 否 | GitLab 实例地址（如 `https://gitlab.example.com`）。未设置时从项目 git 远程地址自动推导；其存在（且无 `GITEA_*` 连接变量）会选定 GitLab 模式。内嵌的 `user:token@` userinfo 会在加载时被剥离——令牌应放在 `GITLAB_REPO_URL` 或凭据链中，不要写进 base URL。 |
+| `GITLAB_TOKEN` | 否 | GitLab API 访问令牌。是多个认证候选之一；排在 `GITLAB_REPO_URL` userinfo 与 `.git/config [gitlab]` 令牌之后、git 凭据机制之前。始终以 `Authorization: Bearer <token>` 头发送。与 host 绑定：只作用于启动时解析出的实例 host——运行时用 `configure_gitlab` 切到其他 host 后会被丢弃，切回后恢复。 |
 | `GITLAB_REPO_URL` | 否 | `GITEA_REPO_URL` 的 GitLab 对应变量——一个带凭据的克隆地址，同时提供实例地址、默认 owner/project 和一个 `Bearer` 认证候选。其存在（且无 `GITEA_*` 连接变量）会选定 GitLab 模式。 |
 | `GITLAB_DEFAULT_OWNER` | 否 | 默认项目所有者（GitLab 模式），免去每次传入 `owner` 参数 |
 | `GITLAB_DEFAULT_REPO` | 否 | 默认项目名称（GitLab 模式），免去每次传入 `repo` 参数 |
@@ -113,19 +113,46 @@ node dist/cli.js
    且未设置任何 `GITEA_*` 连接变量时，自动选定 GitLab；
 3. 默认仍为 `gitea`（既有配置行为不变）。
 
-GitLab 模式下，相同的 68 个业务工具名运行在 GitLab REST API v4（`/api/v4`）之上，
-并以 `configure_gitlab` / `gitlab_status` 取代 `configure_gitea` / `gitea_status`。
+GitLab 模式下，相同的 95 个工具（91 个业务工具、`resolve_repo`、`list_my_repos`，
+并以 `configure_gitlab` / `gitlab_status` 取代 `configure_gitea` / `gitea_status`）
+运行在 GitLab REST API v4（`/api/v4`）之上。
 发现机制与 Gitea 契约一致：`GITLAB_REPO_URL` 仓库地址、git 配置中的
 `[gitlab "<baseUrl>"] token`、`GITLAB_TOKEN`
 以及 `git credential fill`——所有凭据只以 `Authorization: Bearer <token>` 头发送
-（绝不通过 URL 查询参数传递）。
+（绝不通过 URL 查询参数传递）。host 绑定规则同样适用：`GITLAB_TOKEN` 与不带地址的
+`[gitlab] token` 段只作用于启动时解析出的 host，运行时用 `configure_gitlab`
+切换到其他 host 后仅保留 host 作用域的凭据。
 
 覆盖说明——无 GitLab 对应物的操作会返回类型化的 `GitLabUnsupportedError`，仅
 Premium/Ultimate 可用的操作会返回 `GitLabTierError`（都不是原始 API 错误）：
 
-- **完全可用**：议题、评论（列出/创建）、标签、里程碑、主题、合并请求、
-  Release（列出/创建/按 tag 查询）、Wiki 页面、流水线（Actions 工具组：
-  列出/查询/取消/重跑）。
+- **完全可用**：议题、评论（列出/创建）、标签、里程碑、主题、合并请求、仓库复刻
+  （fork）、Release（列出/创建/按 tag 查询）、Wiki 页面、分支（列出/查询/创建/删除/对比）、
+  流水线（Actions 工具组：列出/查询/取消/重跑；`list_workflow_jobs` 列出流水线 job、
+  `get_workflow_job_logs` 取 job trace 纯文本、`delete_workflow_run` 删除流水线——
+  `list_workflow_jobs` 的 `status` 直接透传为 GitLab 的 `scope[]` 过滤器，两套 job
+  词汇不同（Gitea 的 `in_progress` / `cancelled` 对应 GitLab 的 `running` /
+  `canceled`））、
+  `get_file_contents`（repository files API——`ref` 缺省解析项目默认分支，而 Gitea
+  端由 API 自行推断），以及议题指派人（`add_issue_assignees` /
+  `remove_issue_assignees` 先经项目成员 API 把用户名解析为成员 ID，再以
+  `add_assignee_ids` / `remove_assignee_ids` 编辑议题）。
+- **近似映射**：GitLab 没有原生的 PR 评审对象——`list_pull_reviews` 由审批
+  API 与合并请求的 note 组合而成，`get_pull_review` 按 note id 寻址，
+  `create_pull_review` 把 `APPROVE` 映射为审批 API、`REQUEST_CHANGES` 映射为
+  note + 取消审批、`COMMENT` 映射为普通 note，行级评论通过合并请求的
+  diff refs 钉到 discussion 上。`update_pull_review` 编辑对应 note 的正文，
+  `list_pull_review_comments` 把合并请求的 discussion 摊平为 note 列表（排除
+  system note；解析状态不在载荷中；其 `page` 是起始页，从该页连拉到第一个短页，
+  与 Gitea 的精确分页不同），`resolve_review_comment` /
+  `reply_review_comment` 解析或回复包裹该 note 的
+  discussion（GitLab 不支持按单个 note 解析/回复）。`search_code` 映射为项目
+  搜索 API 的 `scope=blobs`（显式 `ref` 会透传，缺省为默认分支；未开启
+  Advanced Search 的实例会收到 API 自身的报错）。`cherry_pick_commit` /
+  `revert_commit` 映射为 repository commits API：cherry-pick 透传 `dry_run` 与
+  `message`，revert 透传 `dry_run`；GitLab 没有对应物的选项——`new_branch`、
+  `force_push`、`signoff`、作者/提交者身份与日期、revert 的 `message`——会返回
+  类型化错误。
 - **付费层限制（GitLab Premium/Ultimate）**：议题依赖/阻塞工具组
   （`list_issue_dependencies`、`add/remove_issue_dependency`、`list_issue_blocks`、
   `add/remove_issue_block`、`check_issue_blocked`）——GitLab Free 会拒绝阻塞类
@@ -134,9 +161,13 @@ Premium/Ultimate 可用的操作会返回 `GitLabTierError`（都不是原始 AP
   （GitLab 评论按议题内 note 寻址）；`get_release`、`update_release`、
   `delete_release`（GitLab Release 以 `tag_name` 寻址——请用
   `get_release_by_tag`）；`rerun_action_run_failed_jobs`；`list_wiki_revisions`；
-  `merge_pull_request` 的 `rebase` / `rebase-merge` 策略；以及 release 的
+  `merge_pull_request` 的 `rebase` / `rebase-merge` 策略；`list_projects` /
+  `get_project`（GitLab 没有项目看板 REST API，其 Premium issue board 是另一类对象）；
+  `list_merge_queue`（merge train 仅 Premium 可用，且没有读取端点）；以及 release 的
   `draft`/`prerelease` 标志、`update_repo` 的 `website`/`private`、wiki 的
-  `message`、`search_issues` 的 `labels` 过滤参数。
+  `message`、`update_issue` 与 `update_pull_request` 的 `content_version`
+  （GitLab 无乐观锁版本，字段被静默忽略、编辑无条件生效）、`search_issues` 的
+  `labels` 过滤参数。
 - **寻址规则**遵循 GitLab 约定：议题与合并请求按项目内 `iid`，里程碑与流水线按
   数字 ID，Release 按 `tag_name`，Wiki 按 slug；响应返回 GitLab 原生 JSON
   （`iid`、`web_url`、`references` 等）。
@@ -174,18 +205,30 @@ Premium/Ultimate 可用的操作会返回 `GitLabTierError`（都不是原始 AP
 1. `GITEA_REPO_URL` 仓库地址——当其 host 与实例一致时，内嵌的 `user:secret` userinfo
    会成为最高优先级候选，并按与 git 凭据相同的用户名启发式确定尝试顺序（真实用户名
    先试 `basic`；`oauth2` / `x-oauth-basic` / 令牌写在用户名位置时先试 `token`）。
-2. `.git/config` 中的 `[gitea "<baseUrl>"]` 段（不带地址的 `[gitea]` 段作为全局兜底），通过
+2. `.git/config` 中的 `[gitea "<baseUrl>"]` 段，通过
    `git config get --url=<baseUrl> gitea.token` 读取：
    ```ini
    [gitea "https://gitea.example.com"]
        token = <your-token>
    ```
-   始终以 `Authorization: token <token>` 发送。
-3. `GITEA_TOKEN` 环境变量 —— 同样以 `Authorization: token` 发送。运行时无法使用 `git` 时，
+   始终以 `Authorization: token <token>` 发送。带地址的段在其 URL 匹配的 host 上生效；
+   若命中的值来自不带地址的 `[gitea]` 段（git 的全局兜底），则与下文的 `GITEA_TOKEN`
+   一样受 host 绑定约束。
+3. `GITEA_TOKEN` 环境变量 —— 同样以 `Authorization: token` 发送。与 host 绑定：仅当实例
+   host 与启动时解析出的 host 一致时才会收集。运行时无法使用 `git` 时，
    上述环境变量来源是仅剩的候选。
 4. git 自身会为实例 host 使用的凭据，通过 `git credential fill` 获取（配置链 + 凭据 helper——
    存储文件、OS 钥匙串或你配置的任何 helper）。同一 host 存在多个身份时由 git 选取；
    `configure_gitea` 的 `username` 可将查找收窄到该身份。
+
+**Host 绑定。** 自身不携带 host 信息的凭据——`GITEA_TOKEN` 与不带地址的 `[gitea] token`
+配置兜底——绑定到启动时解析出的实例 host（`GITEA_BASE_URL`，否则 `GITEA_REPO_URL` 的
+host，否则第一个 git 远程的 host）。运行时用 `configure_gitea` 切换到其他 host 后，重新
+发现凭据时不包含它们：新 host 上只有 host 作用域的来源生效（带地址的 `[gitea "<url>"] token`、
+`GITEA_REPO_URL` 的 userinfo、`git credential fill`——各自只作用于自己的 host）；切回启动
+host 后恢复。服务器未配置启动（无绑定 host）时，host 无关来源对运行时设置的 `base_url`
+一律不生效——第二个实例的令牌请放进带地址的配置段或 git 凭据库。这样，工具传入的
+`base_url` 无法把启动令牌发往另一台服务器。
 
 git 凭据的 `password` 字段可能是真正的 PAT、账户登录密码，或 OAuth token —— git 存的是
 用户在密码提示里输入的任何内容，服务端无法静态区分。因此凭据会以**两种认证方案**
@@ -205,6 +248,11 @@ git 凭据的 `password` 字段可能是真正的 PAT、账户登录密码，或
 **诊断。** `gitea_status` 工具（见[仓库辅助](#仓库辅助-repository-helpers)）返回当前状态的脱敏
 视图 —— 哪个候选处于 active、哪些已耗尽、最近一次的状态码 —— 永不暴露密钥本身。排查 `401` 时
 用它代替盲猜。
+
+**版本门。** 依赖较新 Gitea 端点的工具（表格中标注"需要 Gitea x.y.z+"的行）会在调用 API
+之前检查检测到的服务端版本（`gitea_status` → `serverVersion`）。服务端版本过低时，工具返回
+友好、可行动的错误，指明最低版本与具体替代路径，而不是抛出难以理解的 404；版本无法检测时
+放行调用，以服务端的真实响应为准。GitLab 平台不触发版本门。
 
 若所有来源都未解析到凭据，服务器仍会以匿名方式启动。公开仓库可读；私有仓库和写操作返回
 `401` —— 此时使用 `gitea-configure` 技能引导配置，或设置 `GITEA_TOKEN`。
@@ -296,9 +344,11 @@ gitea-mcp
 
 ## 可用工具
 
-> 下表描述工具契约。在 GitLab 平台上，相同的 68 个业务工具运行于 GitLab REST
-> API v4（并以 `configure_gitlab` / `gitlab_status` 取代 `configure_gitea` /
-> `gitea_status`）——各工具的覆盖差异见 [GitLab 支持](#gitlab-支持)。
+> 下表描述工具契约——每个平台注册 95 个工具（91 个共享业务工具、`resolve_repo`、
+> `list_my_repos`，外加该平台的 configure/status 诊断对）。在 GitLab 平台上，
+> 相同的 95 个工具运行于 GitLab REST API v4（并以 `configure_gitlab` /
+> `gitlab_status` 取代 `configure_gitea` / `gitea_status`）——各工具的覆盖差异
+> 见 [GitLab 支持](#gitlab-支持)。
 
 ### 议题 (Issues)
 
@@ -307,9 +357,16 @@ gitea-mcp
 | `list_issues` | 列出议题（可按 `state`、`labels` 筛选及分页） |
 | `get_issue` | 按 `index`（议题编号）获取单个议题 |
 | `create_issue` | 创建议题，支持 `title`、`body`、`assignee`、`labels`、`milestone` |
-| `update_issue` | 更新议题字段或 `state` |
+| `update_issue` | 更新议题字段或 `state` —— 可选 `content_version`（取自 `get_issue`）为正文编辑提供乐观锁（冲突返回 409；需 Gitea 1.26+，旧服务端忽略该字段） |
 | `delete_issue` | 按 `index` 删除议题 |
 | `search_issues` | 跨仓库搜索议题，支持 `query`、`type`、`state`、`labels` |
+| `add_issue_assignees` | 在现有指派人基础上追加指派用户（需 Gitea 1.27.0+；旧版本返回版本门提示） |
+| `remove_issue_assignees` | 按用户名移除指派（需 Gitea 1.27.0+；旧版本返回版本门提示） |
+
+> **说明：** `update_issue` 的 `assignees` 字段会整体替换指派人集合；要在不丢掉
+> 其余指派人的前提下增删，请用 `add_issue_assignees` / `remove_issue_assignees`。
+> 这两个端点与 PR 共用（把 PR 编号作为 `index` 传入——PR #N == Issue #N），且需
+> Gitea 1.27.0+；旧服务端会返回版本门提示并建议改用 `update_issue` 兜底。
 
 ### 议题依赖 (Issue Dependencies)
 
@@ -325,7 +382,8 @@ gitea-mcp
 
 > **说明：** 依赖类工具要求仓库开启 `enable_issue_dependencies`（返回 404 表示未开启）。
 > `dep_owner` / `dep_repo` 默认与该议题同库，也可指向其它仓库（需实例开启
-> `AllowCrossRepositoryDependencies`）。变更类工具返回路径议题的 JSON。
+> `AllowCrossRepositoryDependencies`，且较新的 Gitea 版本默认把跨仓库依赖进一步
+> 限制在同一 owner 内）。变更类工具返回路径议题的 JSON。
 
 ### 评论 (Comments)
 
@@ -333,14 +391,14 @@ gitea-mcp
 |------|------|
 | `list_comments` | 列出某个议题的评论 |
 | `create_comment` | 为议题添加评论 |
-| `update_comment` | 按 `id` 更新评论 |
+| `update_comment` | 按 `id` 更新评论 —— 无乐观锁（任何 Gitea 版本的评论编辑都不接受 `content_version`；编辑前先重新读取） |
 | `delete_comment` | 按 `id` 删除评论 |
 
 ### 议题附件 (Issue Attachments)
 
 | 工具 | 说明 |
 |------|------|
-| `create_issue_attachment` | 将本地文件（`file_path`）上传为议题（`index`）的附件，可选 `name` 重命名。路径受限：必须位于上传根目录（cwd 或 `GITEA_UPLOAD_ROOT`）内，且通过扩展名白名单与大小上限 |
+| `create_issue_attachment` | 将本地文件（`file_path`）上传为议题（`index`）的附件，可选 `name` 重命名。路径受限：必须位于上传根目录（cwd 或 `GITEA_UPLOAD_ROOT`）内，通过扩展名白名单（纯文本、文档、图片、归档、补丁；结构化配置与凭证命名文件会被拒绝）与大小上限 |
 | `list_issue_attachments` | 列出议题的附件 |
 | `get_issue_attachment` | 按 `attachment_id` 获取单个附件的元数据 |
 | `edit_issue_attachment` | 按 `attachment_id` 重命名附件 |
@@ -348,6 +406,8 @@ gitea-mcp
 | `create_issue_comment_attachment` | 将本地文件上传为评论（`comment_id`）的附件，可选 `name` 重命名；路径限制与 `create_issue_attachment` 相同 |
 
 > **说明：** 附件工具的 `file_path` 读取运行 `gitea-mcp` 的机器上的本地文件。
+> 扩展名白名单接受纯文本、文档、图片、归档、补丁；结构化配置格式（`.json`、`.yml`、`.yaml`、`.xml`）
+> 与凭证命名文件（`*credential*`、`*service-account*`、`*secret*`、`*token*`、`hosts.yml`、`settings.xml`、`auth.json`）会被拒绝。
 > 实例可能禁用附件功能（返回 404 表示未开启），并限制上传大小（超限返回 413/422）。
 
 ### 标签 (Labels)
@@ -386,18 +446,39 @@ gitea-mcp
 
 | 工具 | 说明 |
 |------|------|
-| `list_pull_requests` | 列出仓库的 PR（按状态、标签、排序、里程碑筛选） |
+| `list_pull_requests` | 列出仓库的 PR（按状态、标签、排序、里程碑筛选）——`state` 总是显式传递且默认 `open`（Gitea 29.0 把服务端默认值从 all 改为 open） |
 | `get_pull_request` | 按 PR 编号获取单个 PR 详情 |
 | `create_pull_request` | 创建 PR（标题、源分支 head、目标分支 base、正文） |
-| `update_pull_request` | 编辑 PR 或关闭/重开（state: open \| closed） |
-| `merge_pull_request` | 合并 PR（策略: merge \| squash \| rebase \| rebase-merge）—— **不可逆** |
+| `update_pull_request` | 编辑 PR 或关闭/重开（state: open \| closed）——可选 `content_version`（取自 `get_pull_request`）为正文编辑提供乐观锁（冲突返回 409；需 Gitea 1.26+，旧服务端忽略该字段） |
+| `merge_pull_request` | 合并 PR（策略: merge \| squash \| rebase \| rebase-merge），可选 `merge_title` / `merge_message` 定制提交标题/正文—— **不可逆**；缺省时提交消息由服务端生成，其默认措辞在 Gitea 29.0 有变化 |
 | `is_pull_merged` | 检查 PR 是否已合并 |
 | `list_pull_commits` | 列出 PR 中的提交 |
 | `list_pull_files` | 列出 PR 变更的文件 |
+| `list_pull_reviews` | 列出 PR 上的评审（通过 / 请求修改 / 评论） |
+| `get_pull_review` | 按评审 `id` 获取单条评审 |
+| `create_pull_review` | 提交评审：event 取 `APPROVE` \| `REQUEST_CHANGES` \| `COMMENT`，可附总结正文与钉在 diff 内的行级评论（发送给 Gitea 时映射为 `APPROVED`） |
+| `update_pull_review` | 按评审 `id` 修改已提交评审的总结正文——需要 Gitea 29.0.0+ |
+| `resolve_review_comment` | 解决或重开一条评审评论线程（`resolved: true` \| `false`）——需要 Gitea 1.26.0+ |
+| `reply_review_comment` | 在评审评论线程内回复（按评论 `id`）——需要 Gitea 1.27.0+ |
+| `list_pull_review_comments` | 列出 PR 的全部评审评论及其评论 `id`——`resolve_review_comment` / `reply_review_comment` 的 id 来源（需要 Gitea 29.0.0+；旧版本返回版本门提示） |
 
 > **说明：** PR 与 issue 共享编号空间（PR #N == Issue #N）。PR 的评论、标签、
 > 里程碑复用 **issue** 工具——把 PR 编号当作 `index` 传入即可。只有 PR 专属操作
 > 才使用上表工具。
+
+### 分支 (Branches)
+
+| 工具 | 说明 |
+|------|------|
+| `list_branches` | 列出仓库分支（page/limit 分页） |
+| `get_branch` | 按名称获取分支——含斜杠的分支名（如 `feature/login-flow`）会自动做 URL 编码 |
+| `create_branch` | 从已有分支创建新分支（`old_branch_name` 缺省为仓库默认分支，仅接受分支名，不支持 tag/SHA） |
+| `delete_branch` | 删除分支——**不可逆**；默认分支和受保护分支会被服务端拒绝 |
+| `compare_commits` | 比较两个分支或提交（`base`...`head`）——返回 `total_commits` 及 head 领先 base 的提交列表 |
+
+> **说明：** 分支已存在时 `create_branch` 返回 409，先调用 `list_branches` 确认名称。
+> GitLab 平台上 `compare_commits` 映射为 `from`/`to` 查询参数，返回的提交与差异
+> 保持 GitLab 原生字段名。
 
 ### Actions
 
@@ -408,9 +489,16 @@ gitea-mcp
 | `cancel_action_run` | 取消**进行中**的运行（queued、in_progress、running）——部分破坏性 |
 | `rerun_action_run` | 重试整个**已完成**的运行——需 Gitea 1.26.0+ |
 | `rerun_action_run_failed_jobs` | 仅重试已完成运行中失败的 job——需 Gitea 1.26.0+ |
+| `list_workflow_jobs` | 按 `runId` 列出一次运行的全部 job——job 级状态、结论、runner 与步骤状态（需 Gitea 1.25.0+） |
+| `get_workflow_job_logs` | 按 `jobId` 获取 job 的原始日志**纯文本**（需 Gitea 1.24.0+） |
+| `delete_workflow_run` | 按 `runId` 永久删除运行及其 job 与日志——**不可逆**（需 Gitea 1.25.0+） |
 
 > **说明：** 取消仅对进行中的运行有效；重试仅对已完成的运行有效。操作前务必先调用
 > `get_action_run` 确认当前状态，并向用户确认 `runId` 后再取消或重试。
+> `list_workflow_jobs`、`get_workflow_job_logs`、`delete_workflow_run` 在较旧的
+> Gitea 服务端会返回版本门提示（先用 `gitea_status` 的 `serverVersion` 确认）；
+> `delete_workflow_run` 无法撤销——只是想停止进行中的运行时请用
+> `cancel_action_run`。
 
 ### Releases (版本发布)
 
@@ -418,7 +506,7 @@ gitea-mcp
 |------|------|
 | `list_releases` | 列出仓库的版本发布（按 `draft`、`prerelease`、page/limit 筛选） |
 | `get_release` | 按数字 `id` 获取单个版本发布 |
-| `get_release_by_tag` | 按 `tag` 标签名获取版本发布（如 `v1.2.0`） |
+| `get_release_by_tag` | 按 `tag` 标签名获取版本发布（如 `v1.2.0`）——Gitea 29.0 起 tag 匹配区分大小写 |
 | `create_release` | 创建版本发布（`tag_name`、`name` 标题、`body` 发行说明、`target_commitish`、`draft`、`prerelease`） |
 | `update_release` | 更新版本发布的标题、内容、draft/prerelease 标记或重命名 tag |
 | `delete_release` | 按 `id` 删除版本发布——**不可逆** |
@@ -432,9 +520,12 @@ gitea-mcp
 | 工具 | 说明 |
 |------|------|
 | `update_repo` | 编辑仓库元数据——`description`、`name`（重命名）、`website`、`private`、`default_branch`（仅传入的字段会更新） |
+| `fork_repository` | 复刻（fork）仓库到你名下（或 `organization` 指定的组织），可用 `name` 重命名；若复刻已存在，直接返回现有仓库（含 owner/name 与 clone URL） |
 
 > **说明：** `name` 会重命名仓库并改变其 URL，操作前请向用户确认。修改仓库描述时
-> 只需传入 `description`（传空字符串可清空）。
+> 只需传入 `description`（传空字符串可清空）。`fork_repository` 是幂等的——Gitea
+> 对重复复刻返回 409/422，工具改为返回已存在的复刻；GitLab 上 clone URL 字段为
+> `http_url_to_repo` / `ssh_url_to_repo`，且 `name` 只改显示名，不改 URL 路径。
 
 ### Wiki
 
@@ -452,17 +543,41 @@ gitea-mcp
 > 内容始终是纯 Markdown——工具会自动处理 API 的 base64 编解码。需要仓库已开启
 > wiki 功能（否则返回 404）。
 
-### 项目看板 (Projects — 占位工具)
+### 项目看板 (Projects)
 
 | 工具 | 说明 |
 |------|------|
-| `list_projects` | 列出项目看板（看板视图）—— **占位工具：始终返回 `[]`**（Gitea 尚无项目看板 REST API） |
-| `get_project` | 按 `id` 获取项目看板 —— **占位工具：始终返回未找到**（Gitea 尚无项目看板 REST API） |
+| `list_projects` | 列出仓库的项目看板（kanban）—— 可按 `state` 筛选并分页。**要求 Gitea 28.0.0+** |
+| `get_project` | 按 `id` 获取一个项目看板，含议题计数与模板类型。**要求 Gitea 28.0.0+** |
 
-> **说明：** 这两个工具作为稳定契约存在，让规划类工作流可以查询项目看板而不报错。
-> 它们不会发起 HTTP 请求，始终返回空列表 / 未找到。当 Gitea 项目看板 REST API
-> 落地后（[go-gitea/gitea#36824](https://github.com/go-gitea/gitea/issues/36824)），
-> 真实的 HTTP 调用将被透明接入。
+> **说明：** 项目看板 REST API 随 Gitea 28.0.0 首次提供。旧版本实例上这两个工具
+> 会返回版本门错误并注明最低版本——先调 `gitea_status` 查看 `serverVersion`。
+> 看板的列与卡片暂未开放；此期间可用里程碑/标签围绕看板 `id` 规划议题。
+
+### 仓库内容与代码搜索 (Repository Contents & Code Search)
+
+| 工具 | 说明 |
+|------|------|
+| `get_file_contents` | 按 `ref`（缺省为默认分支）读取文件、目录列表、符号链接或子模块条目——文件正文以纯文本返回（已解码 base64） |
+| `search_code` | 在单个仓库内搜索代码——`q` 支持 `"精确短语"`、`/正则/`、`path:DIR`；可选 `ref`。**要求 Gitea 29.0.0+** |
+
+> **说明：** `get_file_contents` 在所有受支持的 Gitea 版本上都可用；传目录路径
+> （`src`）列出条目，传文件路径（`src/index.ts`）读取内容。`search_code` 绑定
+> Gitea 29.0 的仓库级端点（`GET /repos/{owner}/{repo}/code/search`——29.0 同时
+> 提供全局 `GET /search/code`，因本服务器的工具均以仓库寻址而未暴露）。
+
+### 提交维护 (Commit Maintenance)
+
+| 工具 | 说明 |
+|------|------|
+| `cherry_pick_commit` | 按 `sha` 把提交摘取（cherry-pick）到 `branch`（服务端 API 操作，不涉及本地 git）；可选 `new_branch`、`message`、`dry_run`、`force_push`、`signoff`。**要求 Gitea 29.0.0+** |
+| `revert_commit` | 按 `sha` 在 `branch` 上还原提交（服务端 API 操作，不涉及本地 git）；选项与 `cherry_pick_commit` 相同。**要求 Gitea 29.0.0+** |
+| `list_merge_queue` | 获取合并请求的合并队列条目——队列 `position`、`state`（queued / awaiting_checks / mergeable / unmergeable）、`base_branch`。**要求 Gitea 29.0.0+** |
+
+> **说明：** cherry-pick/revert 会在目标分支上写入新提交——操作共享分支前先与
+> 用户确认，并优先用 `dry_run: true` 试探（试探通过会返回确认文本，不产生提交）。
+> `list_merge_queue` 返回 404 表示该合并请求当前没有队列条目——未入队、仓库未
+> 开启合并队列或合并请求不存在，API 对三者不作区分。
 
 ### 仓库辅助 (Repository Helpers)
 
@@ -470,8 +585,8 @@ gitea-mcp
 |------|------|
 | `list_my_repos` | 列出当前用户可访问的仓库 |
 | `resolve_repo` | 从项目 git 远程地址检测 `baseUrl`、`owner`、`repo`（优先 `upstream`，回退 `origin`）；回显的远程地址会剥离内嵌的 userinfo |
-| `gitea_status` | 查看认证处理状态 —— active 候选、已耗尽候选、最近一次错误（脱敏；永不暴露密钥） |
-| `configure_gitea` | 在运行时配置 Gitea 连接（仅当前会话，不持久化）。接受 `base_url`、`owner`、`repo`、`username`。提供 `base_url` 或 `username` 会触发从本地来源重新发现凭据——令牌永不通过此工具传递 |
+| `gitea_status` | 查看连接状态 —— active/已耗尽的认证候选、最近一次错误（脱敏；永不暴露密钥），以及检测到的服务端版本（`serverVersion`）；使用依赖较新 Gitea 的工具前先查看它 |
+| `configure_gitea` | 在运行时配置 Gitea 连接（仅当前会话，不持久化）。接受 `base_url`、`owner`、`repo`、`username`。提供 `base_url` 或 `username` 会触发从本地来源重新发现凭据——令牌永不通过此工具传递。host 无关的令牌（`GITEA_TOKEN`、不带地址的 `[gitea] token` 段）只作用于启动 host；其他 host 仅保留 host 作用域的凭据 |
 
 ## AI 引导与技能
 
@@ -508,6 +623,10 @@ gitea-mcp
 | `gitea-update-pull` | 编辑字段、关闭不合并、重开、WIP 切换 |
 | `gitea-merge-pull` | 合并 PR（先检查可合并性并经用户确认） |
 | `gitea-summarize-pull` | 读取并总结 PR 以供审查 |
+| `gitea-review-pull` | 提交 PR 审查结论（通过 / 需修改 / 仅评论）与行内代码评论 |
+| `gitea-manage-branches` | 列出 / 创建 / 删除分支及比较提交 |
+| `gitea-browse-repo` | 读取仓库文件与搜索代码（`get_file_contents` / `search_code`） |
+| `gitea-fork-repo` | 将仓库 fork 到个人或组织命名空间 |
 | `gitea-find-actions` | 发现 / 读取 Actions 工作流运行 |
 | `gitea-cancel-action` | 取消进行中的运行（先检查状态并经用户确认） |
 | `gitea-rerun-action` | 重试已完成的运行——全部或仅失败的 job |

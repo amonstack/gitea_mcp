@@ -60,6 +60,173 @@ export class GiteaApiError extends Error {
   }
 }
 
+/**
+ * Thrown before any fetch when a request would escape the API surface
+ * (audit M17-F2): a URL path segment built from user input resolved to '.'
+ * or '..' (including percent-encoded variants like %2e%2e — `new URL()`
+ * normalizes both), or the resolved URL escaped the configured API base
+ * path. The message never echoes the rejected value, so raw and
+ * percent-encoded variants of the same input produce identical text.
+ */
+export class PathTraversalError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PathTraversalError";
+  }
+}
+
+/**
+ * Upper bound on decodeURIComponent passes when unwrapping a path segment.
+ * Each pass strips one encoding layer, so the cap bounds how deep a hidden
+ * '..' is recognized ('%2e%2e', '%252e%252e', ...); a value nested deeper
+ * than the cap stays percent-encoded on the wire and cannot be normalized
+ * by the URL parser.
+ */
+const MAX_SEGMENT_DECODE_PASSES = 10;
+
+/**
+ * Repeatedly percent-decode a URL path segment until it is stable (or no
+ * longer fully decodable), exposing '..' hidden behind encoding layers.
+ */
+export function decodeUrlPathSegment(value: string): string {
+  let decoded = value;
+  for (let pass = 0; pass < MAX_SEGMENT_DECODE_PASSES; pass += 1) {
+    let next: string;
+    try {
+      next = decodeURIComponent(decoded);
+    } catch {
+      // A value that is not fully decodable (e.g. a literal "100%") cannot
+      // collapse to a dot segment either — keep it as-is.
+      break;
+    }
+    if (next === decoded) break;
+    decoded = next;
+  }
+  return decoded;
+}
+
+/** Whether a segment is '.' or '..' once percent-encoding layers are unwrapped. */
+export function isDotPathSegment(value: string): boolean {
+  const decoded = decodeUrlPathSegment(value);
+  return decoded === "." || decoded === "..";
+}
+
+/**
+ * Validate one URL path segment built from user input, then percent-encode
+ * it. `field` names the offending parameter in the error so the MCP client
+ * can tell which input was rejected.
+ */
+export function encodePathSegment(value: string, field: string): string {
+  if (isDotPathSegment(value)) {
+    throw new PathTraversalError(
+      `Invalid ${field}: '.' and '..' URL path segments (including percent-encoded variants like %2e%2e) are not allowed`,
+    );
+  }
+  return encodeURIComponent(value);
+}
+
+/** Encode a user-supplied multi-segment path (e.g. a repository filepath). */
+export function encodeFilePathSegments(value: string, field: string): string {
+  return value
+    .split("/")
+    .map((segment) => encodePathSegment(segment, field))
+    .join("/");
+}
+
+/**
+ * Central backstop over an assembled API path: every route segment (the
+ * query string is opaque and never URL-normalized) must not be a dot
+ * segment. Catches any segment that skipped the per-field encodePathSegment
+ * validation, including ones the URL parser would normalize out of
+ * `/api/v1/...` before the request is sent.
+ */
+export function assertApiPathHasNoDotSegments(path: string): void {
+  const queryStart = path.indexOf("?");
+  const routePath = queryStart === -1 ? path : path.slice(0, queryStart);
+  for (const segment of routePath.split("/")) {
+    if (isDotPathSegment(segment)) {
+      throw new PathTraversalError(
+        "Invalid Gitea API request path: '.' and '..' URL path segments (including percent-encoded variants like %2e%2e) are not allowed",
+      );
+    }
+  }
+}
+
+/**
+ * Defense-in-depth after URL construction: the resolved pathname must still
+ * sit inside the API base path (`<baseUrl path>/api/v1`). A pathname that
+ * starts elsewhere means '..' segments were normalized out of the request —
+ * reject instead of fetching.
+ */
+export function assertApiUrlWithinBase(url: URL, baseUrl: string): void {
+  const basePath = new URL(baseUrl).pathname.replace(/\/+$/, "");
+  const apiBase = `${basePath}/api/v1`;
+  if (url.pathname !== apiBase && !url.pathname.startsWith(`${apiBase}/`)) {
+    throw new PathTraversalError(
+      `Gitea API request blocked: resolved URL path ${url.pathname} escapes the API base path ${apiBase}`,
+    );
+  }
+}
+
+/** Upper bound for a successful response body: 10 MiB (audit F5). */
+const MAX_SUCCESS_BODY_BYTES = 10 * 1024 * 1024;
+/** Upper bound for the error body carried in a `GiteaApiError` message: 64 KiB (audit F5). */
+const MAX_ERROR_BODY_BYTES = 64 * 1024;
+/** Fixed placeholder replacing an oversized error body (the HTTP status stays in the message). */
+const ERROR_BODY_OVERFLOW_PLACEHOLDER = "(error body omitted: over the 64 KiB error-body cap)";
+
+/** Upper bound for a server-reported version string (audit F4): longer values resolve to null (fail-open) so a hostile version probe can never plant a huge string in the cache, `gitea_status` output, or gate messages. */
+const MAX_SERVER_VERSION_LENGTH = 64;
+
+/**
+ * Read a response body as text under a byte cap (audit F5): a hostile server
+ * can stream an arbitrarily large body, and an unbounded `response.text()`
+ * would materialize it in memory — and, for error bodies, echo it verbatim
+ * to the MCP client through the thrown `GiteaApiError`. Real responses are
+ * read incrementally and abandoned as soon as the cap would be exceeded;
+ * request mocks that only implement `text()` are capped after the read. On
+ * overflow the caller picks the behavior: success bodies throw the fixed
+ * overflow error; error bodies degrade to the fixed placeholder so the HTTP
+ * status stays informative.
+ */
+async function readBodyText(
+  response: Pick<Response, "body" | "text">,
+  maxBytes: number,
+  overflowBehavior: "throw" | "placeholder",
+  overflowMessage: string,
+): Promise<string> {
+  const reader = response.body?.getReader?.();
+  if (!reader) {
+    const text = await response.text();
+    if (Buffer.byteLength(text) > maxBytes) {
+      if (overflowBehavior === "throw") throw new Error(overflowMessage);
+      return overflowMessage;
+    }
+    return text;
+  }
+  const decoder = new TextDecoder();
+  let received = 0;
+  let text = "";
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (received + value.byteLength > maxBytes) {
+      // Release the connection — never pull the remaining oversized body.
+      try {
+        await reader.cancel();
+      } catch {
+        // Best-effort cleanup while discarding an oversized body.
+      }
+      if (overflowBehavior === "throw") throw new Error(overflowMessage);
+      return overflowMessage;
+    }
+    received += value.byteLength;
+    text += decoder.decode(value, { stream: true });
+  }
+  text += decoder.decode();
+  return text;
+}
+
 export interface Issue {
   id: number;
   number: number;
@@ -77,6 +244,8 @@ export interface Issue {
   assignees?: User[];
   milestone?: Milestone;
   repository: Repository;
+  /** Optimistic-lock version of the issue content (Gitea 1.26+). */
+  content_version?: number;
 }
 
 export interface Label {
@@ -127,6 +296,8 @@ export interface Repo {
   owner: User;
   description?: string;
   html_url: string;
+  clone_url?: string;
+  ssh_url?: string;
   default_branch?: string;
   created_at: string;
   updated_at: string;
@@ -154,6 +325,8 @@ export interface UpdateIssueParams {
   labels?: number[];
   milestone?: number;
   state?: string;
+  /** Optimistic-lock version (Gitea 1.26+); a mismatch fails 409, older servers ignore it. */
+  content_version?: number;
 }
 
 export interface ListIssuesParams {
@@ -270,6 +443,17 @@ export interface PullRequestBranch {
   repo: Repository;
 }
 
+/**
+ * Gitea 29.0 schedules a pull request to auto merge when all checks succeed
+ * (`auto_merge`); older servers never return the field.
+ */
+export interface PullRequestAutoMerge {
+  merge_method?: string;
+  commit_title?: string;
+  commit_message?: string;
+  enabled_by?: User;
+}
+
 export interface PullRequest {
   id: number;
   number: number;
@@ -286,6 +470,8 @@ export interface PullRequest {
   merged?: boolean;
   merged_at?: string;
   mergeable?: boolean;
+  /** Present only on servers that track it (Gitea 29.0+); null when nothing is scheduled. */
+  auto_merge?: PullRequestAutoMerge | null;
   draft?: boolean;
   base: PullRequestBranch;
   head: PullRequestBranch;
@@ -350,6 +536,8 @@ export interface UpdatePullRequestParams {
   labels?: number[];
   milestone?: number;
   state?: "open" | "closed";
+  /** Optimistic-lock version (Gitea 1.26+); a mismatch fails 409, older servers ignore it. */
+  content_version?: number;
 }
 
 export interface MergePullRequestParams {
@@ -357,34 +545,477 @@ export interface MergePullRequestParams {
   repo: string;
   index: number;
   Do: "merge" | "squash" | "rebase" | "rebase-merge";
+  /**
+   * Title for the merge commit (the tool-level `merge_title` alias lands here,
+   * falling back to the raw wire field `MergeTitleField` when given directly).
+   */
   MergeTitleField?: string;
+  /** Message body for the merge commit (`merge_message` alias — see above). */
   MergeMessageField?: string;
+  /** Preferred tool-level aliases, mapped onto the wire fields above. */
+  mergeTitle?: string;
+  mergeMessage?: string;
   SHA?: string;
 }
 
-// ── Projects (placeholder — Gitea has no projects REST API yet) ──
+// ── Branches ──
+
+/** Author/committer identity of a `PayloadCommit`. */
+export interface PayloadUser {
+  name?: string;
+  email?: string;
+  username?: string;
+}
+
+/** GPG signature info attached to a `PayloadCommit`. */
+export interface PayloadCommitVerification {
+  verified?: boolean;
+  reason?: string;
+  signature?: string;
+  signer?: PayloadUser;
+  payload?: string;
+}
 
 /**
- * Repository project board. No live shape exists yet — the fields here
- * anticipate the upstream API (go-gitea/gitea#36824) so that wiring real HTTP
- * calls later is a mechanical change inside `listProjects` / `getProject`.
+ * Gitea's `PayloadCommit` — the commit attached to a `Branch`. The sha lives
+ * in `id` (unlike the compare endpoint's commits, which use `sha`).
+ */
+export interface PayloadCommit {
+  id?: string;
+  message?: string;
+  url?: string;
+  author?: PayloadUser;
+  committer?: PayloadUser;
+  verification?: PayloadCommitVerification;
+  timestamp?: string;
+  added?: string[];
+  removed?: string[];
+  modified?: string[];
+}
+
+/** A repository branch as returned by the branch endpoints. */
+export interface Branch {
+  name: string;
+  commit?: PayloadCommit;
+  protected: boolean;
+  required_approvals?: number;
+  enable_status_check?: boolean;
+  status_check_contexts?: string[];
+  user_can_push?: boolean;
+  user_can_merge?: boolean;
+  effective_branch_protection_name?: string;
+}
+
+export interface ListBranchesParams {
+  owner: string;
+  repo: string;
+  page?: number;
+  limit?: number;
+}
+
+// ── Pull request reviews ──
+
+/**
+ * One review submitted on a pull request. `state` uses Gitea's wire
+ * vocabulary (APPROVED / REQUEST_CHANGES / COMMENT / PENDING / REQUEST_REVIEW)
+ * — an approving review is `APPROVED`, matching the `APPROVE` event sent at
+ * creation time.
+ */
+export interface PullReview {
+  id: number;
+  user?: User;
+  state: string;
+  body?: string;
+  commit_id?: string;
+  official?: boolean;
+  stale?: boolean;
+  dismissed?: boolean;
+  comments_count?: number;
+  html_url?: string;
+  pull_request_url?: string;
+  submitted_at?: string;
+  updated_at?: string;
+}
+
+/** One line comment inside a review. */
+export interface PullReviewComment {
+  id: number;
+  body: string;
+  user?: User;
+  pull_request_review_id?: number;
+  path: string;
+  diff_hunk?: string;
+  /** Line number in the NEW file version the comment anchors to. */
+  position?: number;
+  /** Line number in the OLD file version (for comments on removed lines). */
+  original_position?: number;
+  commit_id?: string;
+  original_commit_id?: string;
+  html_url?: string;
+  pull_request_url?: string;
+  created_at?: string;
+  updated_at?: string;
+  /** Last commented line in the current diff; null when the comment is outdated (Gitea 29.0+ payload). */
+  line?: number | null;
+  /** The line the comment was last written on (Gitea 29.0+ payload). */
+  original_line?: number | null;
+  /** First line of a multi-line comment (Gitea 29.0+ payload). */
+  start_line?: number | null;
+  /** Diff side of the anchor: LEFT (removed/old lines) or RIGHT (added/new lines) (Gitea 29.0+ payload). */
+  side?: "LEFT" | "RIGHT";
+  /** The comment that started the conversation — set on replies only (Gitea 29.0+ payload). */
+  in_reply_to_id?: number;
+  /** User who resolved the thread; absent/null while unresolved (in the payload since at least v28.0.0). */
+  resolver?: User;
+}
+
+/** Params of the PR-wide review-comment list (`GET /pulls/{index}/comments`, Gitea 29.0+). */
+export interface ListPullReviewCommentsParams {
+  owner: string;
+  repo: string;
+  index: number;
+  page?: number;
+  limit?: number;
+}
+
+/**
+ * A line comment of a review being created. `line` anchors inside the diff:
+ * with `side: "new"` (the default) it is sent as Gitea's `new_position`, with
+ * `side: "old"` as `old_position` (removed lines).
+ */
+export interface CreatePullReviewCommentParams {
+  path: string;
+  body: string;
+  line?: number;
+  side?: "new" | "old";
+}
+
+export interface CreatePullReviewParams {
+  owner: string;
+  repo: string;
+  index: number;
+  /**
+   * The public review verdict. Gitea's wire value for approval is
+   * `APPROVED`, so `APPROVE` is mapped at the call site; the other two
+   * events are sent verbatim.
+   */
+  event: "APPROVE" | "REQUEST_CHANGES" | "COMMENT";
+  body?: string;
+  commit_id?: string;
+  comments?: CreatePullReviewCommentParams[];
+}
+
+export interface ListPullReviewsParams {
+  owner: string;
+  repo: string;
+  index: number;
+  page?: number;
+  limit?: number;
+}
+
+export interface UpdatePullReviewParams {
+  owner: string;
+  repo: string;
+  index: number;
+  id: number;
+  body: string;
+}
+
+/**
+ * `index` is not part of Gitea's resolve path (comment ids are global), but
+ * GitLab addresses discussions only under a merge request, so the mirror
+ * needs it — the tool schema therefore requires it on every platform.
+ */
+export interface ResolveReviewCommentParams {
+  owner: string;
+  repo: string;
+  index: number;
+  id: number;
+  resolved: boolean;
+}
+
+export interface ReplyReviewCommentParams {
+  owner: string;
+  repo: string;
+  index: number;
+  id: number;
+  body: string;
+}
+
+/**
+ * Body of Gitea's create-branch endpoint. The wire field for the source ref
+ * is `old_branch_name` (Gitea also accepts `old_ref_name` since 1.22, where
+ * `old_branch_name` is marked deprecated — but `old_ref_name` does not exist
+ * on pre-1.22 instances, while `old_branch_name` works everywhere: the 1.22+
+ * handler falls back to it when `old_ref_name` is empty).
+ */
+export interface CreateBranchParams {
+  owner: string;
+  repo: string;
+  new_branch_name: string;
+  old_branch_name?: string;
+}
+
+/** Meta info of a parent commit reference in a compare result. */
+export interface CommitMeta {
+  url?: string;
+  sha?: string;
+  created?: string;
+}
+
+/**
+ * One commit entry of a compare result (Gitea's `Commit` model, pruned to
+ * the fields callers consume). Note the sha lives in `sha` here — branch
+ * commits use `PayloadCommit.id`.
+ */
+export interface CompareCommit {
+  url?: string;
+  html_url?: string;
+  sha?: string;
+  created?: string;
+  author?: User;
+  committer?: User;
+  parents?: CommitMeta[];
+  commit?: {
+    url?: string;
+    message?: string;
+    author?: { name: string; email: string; date?: string };
+    committer?: { name: string; email: string; date?: string };
+  };
+}
+
+/** Result of comparing two branches/commits (`GET /repos/{o}/{r}/compare/{basehead}`). */
+export interface Compare {
+  total_commits: number;
+  commits: CompareCommit[];
+}
+
+export interface CompareCommitsParams {
+  owner: string;
+  repo: string;
+  base: string;
+  head: string;
+}
+
+// ── Projects ──
+
+/**
+ * Repository project board (Gitea's `Project` model, live shape per the
+ * v28.0.0/v29.0.0 swagger — the REST API first shipped in 28.0). Only the
+ * fields callers consume are declared; unknown fields pass through as-is.
  */
 export interface Project {
   id: number;
   title: string;
   description?: string;
-  state: string;
+  /** `"open"` or `"closed"`. */
+  state?: string;
+  /** `"individual"`, `"repository"`, or `"organization"`. */
+  type?: string;
+  card_type?: string;
+  template_type?: string;
+  html_url?: string;
+  creator?: User;
+  /** Deprecated upstream — prefer `creator`. */
+  creator_id?: number;
+  /** Deprecated upstream — prefer `state`. */
+  is_closed?: boolean;
+  num_issues?: number;
+  num_open_issues?: number;
+  num_closed_issues?: number;
+  owner_id?: number;
+  repo_id?: number;
+  created_at?: string;
+  /** null only for legacy rows that carry no update timestamp. */
+  updated_at?: string | null;
+  closed_at?: string | null;
 }
 
 export interface ListProjectsParams {
   owner: string;
   repo: string;
+  /** Project state filter — `open`, `closed`, or `all`. */
+  state?: "open" | "closed" | "all";
+  page?: number;
+  limit?: number;
 }
 
 export interface GetProjectParams {
   owner: string;
   repo: string;
   id: number;
+}
+
+// ── Repository contents & code search ──
+
+export interface GetFileContentsParams {
+  owner: string;
+  repo: string;
+  /** Path of the file, dir, symlink, or submodule inside the repo. */
+  filepath: string;
+  /** Commit/branch/tag to read from; defaults to the default branch. */
+  ref?: string;
+}
+
+/**
+ * One entry of the contents API (Gitea's `ContentsResponse`, pruned). For
+ * `type: "file"` entries the client decodes the API's base64 payload, so
+ * `content` is plain text and `encoding` is dropped; for `dir` entries the
+ * API returns an array of metadata-only entries instead of one object.
+ */
+export interface ContentsEntry {
+  name: string;
+  path: string;
+  sha: string;
+  /** `"file"`, `"dir"`, `"symlink"`, or `"submodule"`. */
+  type: string;
+  size: number;
+  /** Only for files on the raw API — `"base64"`; decoded before returning. */
+  encoding?: string | null;
+  /** Plain-text file body (decoded); null for dirs/symlinks/submodules. */
+  content?: string | null;
+  html_url?: string;
+  url?: string;
+  git_url?: string;
+  download_url?: string | null;
+  /** Symlink target, populated for `type: "symlink"`. */
+  target?: string | null;
+  /** Populated for `type: "submodule"`. */
+  submodule_git_url?: string | null;
+  last_commit_sha?: string;
+  last_commit_message?: string;
+  lfs_oid?: string;
+  lfs_size?: number;
+}
+
+export interface SearchCodeParams {
+  owner: string;
+  repo: string;
+  /**
+   * All terms must occur in a file. Supports `"exact phrases"`, /regexp/,
+   * and `path:DIR` — language and repository qualifiers are not supported.
+   */
+  q: string;
+  /** Commit/branch/tag to search; defaults to the default branch. */
+  ref?: string;
+  page?: number;
+  limit?: number;
+}
+
+/** One text match inside a code-search hit (Gitea's `CodeSearchTextMatch`). */
+export interface CodeSearchTextMatch {
+  text?: string;
+}
+
+/** One matching file (Gitea's `CodeSearchResultItem`, pruned). */
+export interface CodeSearchResultItem {
+  name: string;
+  path: string;
+  /** File URL at the searched commit. */
+  html_url?: string;
+  /** Contents API URL at the searched commit. */
+  url?: string;
+  language?: string;
+  repository?: Repository;
+  text_matches?: CodeSearchTextMatch[];
+}
+
+/** Result envelope of repo-scoped code search (Gitea's `CodeSearchResults`). */
+export interface CodeSearchResults {
+  total_count: number;
+  /** Whether the search stopped early. */
+  incomplete_results?: boolean;
+  items: CodeSearchResultItem[];
+}
+
+// ── Commit maintenance (cherry-pick / revert / merge queue) ──
+
+/** A person's identity on a commit (Gitea's `Identity`). */
+export interface CommitIdentity {
+  name?: string;
+  email?: string;
+}
+
+/** Author/committer dates for a written commit (Gitea's `CommitDateOptions`). */
+export interface CommitDateOptions {
+  author?: string;
+  committer?: string;
+}
+
+/**
+ * Body of Gitea's cherry-pick endpoint; revert takes the same shape (both
+ * bind Gitea's `CherryPickOptions`). Server-side API operations — no local
+ * git involved.
+ */
+export interface CherryPickCommitParams {
+  owner: string;
+  repo: string;
+  /** SHA of the commit to cherry-pick. */
+  sha: string;
+  /** Base branch for the changes; defaults to the default branch. */
+  branch?: string;
+  /** New branch created from `branch` to commit to instead of `branch`. */
+  new_branch?: string;
+  /** Commit message; a server-composed default when omitted. */
+  message?: string;
+  /** Check applicability only — nothing is committed (204 on success). */
+  dry_run?: boolean;
+  /** Force-push when the target branch already exists. */
+  force_push?: boolean;
+  /** Add a Signed-off-by trailer by the committer. */
+  signoff?: boolean;
+  author?: CommitIdentity;
+  committer?: CommitIdentity;
+  dates?: CommitDateOptions;
+}
+
+/** Revert shares Gitea's `CherryPickOptions` wire body with cherry-pick. */
+export type RevertCommitParams = CherryPickCommitParams;
+
+/**
+ * Response of Gitea's cherry-pick / revert endpoints (its `FileResponse`):
+ * the written commit plus the resulting file content. Pruned to what
+ * callers consume.
+ */
+export interface CommitWriteResult {
+  commit?: {
+    sha?: string;
+    html_url?: string;
+    message?: string;
+    author?: { name?: string; email?: string; date?: string };
+    committer?: { name?: string; email?: string; date?: string };
+  };
+  content?: ContentsEntry;
+  verification?: { verified?: boolean; reason?: string; signature?: string };
+}
+
+/** A pull request waiting in a merge queue (Gitea's `MergeQueueEntry`). */
+export interface MergeQueueEntry {
+  /** Index of the pull request. */
+  pull_request_index: number;
+  /** Branch the pull request merges into. */
+  base_branch: string;
+  /** `queued`, `awaiting_checks`, `mergeable`, or `unmergeable`. */
+  state: string;
+  /** Position in the queue, starting at 1. */
+  position: number;
+  enqueued_at?: string;
+  enqueuer?: User;
+  /** Head commit of the pull request when it was added. */
+  head_sha?: string;
+  /** Whether the pull request jumped to the front of the queue. */
+  jump?: boolean;
+  /** Queue commit testing the pull request; empty until built. */
+  merge_group_head_sha?: string;
+  /** Ref of the queue commit; empty until built. */
+  merge_group_head_ref?: string;
+}
+
+export interface ListMergeQueueParams {
+  owner: string;
+  repo: string;
+  /** Pull request number. */
+  index: number;
 }
 
 // ── Repository ──
@@ -397,6 +1028,13 @@ export interface UpdateRepoParams {
   website?: string;
   private?: boolean;
   default_branch?: string;
+}
+
+export interface ForkRepoParams {
+  owner: string;
+  repo: string;
+  name?: string;
+  organization?: string;
 }
 
 // ── Wiki ──
@@ -512,6 +1150,46 @@ export interface ListActionRunsParams {
   limit?: number;
 }
 
+/** One job of an Actions workflow run (the ActionWorkflowJob swagger model). */
+export interface ActionWorkflowJob {
+  id: number;
+  name: string;
+  status: string;
+  conclusion?: string;
+  head_branch?: string;
+  head_sha?: string;
+  run_id?: number;
+  run_attempt?: number;
+  workflow_id?: number;
+  number?: number;
+  started_at?: string;
+  completed_at?: string;
+  created_at?: string;
+  url?: string;
+  html_url?: string;
+  run_url?: string;
+  job_url?: string;
+  runner_id?: number;
+  runner_name?: string;
+  labels?: string[];
+  steps?: { name?: string; number?: number; status?: string; conclusion?: string }[];
+}
+
+/** GET /repos/{owner}/{repo}/actions/runs/{run}/jobs response envelope. */
+export interface ActionWorkflowJobsResponse {
+  total_count: number;
+  jobs: ActionWorkflowJob[];
+}
+
+export interface ListWorkflowJobsParams {
+  owner: string;
+  repo: string;
+  runId: number;
+  status?: string;
+  page?: number;
+  limit?: number;
+}
+
 // ── Releases ──
 
 /**
@@ -586,6 +1264,13 @@ export interface UpdateReleaseParams {
 export class GiteaClient {
   private baseUrl: string | null;
   private candidates: CandidateCredential[];
+  /**
+   * Instance-level server-version cache. `undefined` = never fetched; a
+   * non-undefined value (version string OR null from a failed attempt) is
+   * the cached outcome — both successes and failures are cached so the
+   * version probe runs at most once per connection.
+   */
+  private cachedServerVersion: string | null | undefined;
 
   constructor(config: GiteaConfig = {}) {
     this.baseUrl = config.baseUrl ? GiteaClient.normalizeBaseUrl(config.baseUrl) : null;
@@ -656,6 +1341,9 @@ export class GiteaClient {
         lastTriedScheme: undefined,
       }));
     }
+    // The version belongs to the previous connection — drop the cache so the
+    // next getServerVersion() probes the (possibly new) instance.
+    this.cachedServerVersion = undefined;
   }
 
   /** Whether the client has a baseUrl and can make API calls. */
@@ -666,6 +1354,34 @@ export class GiteaClient {
   /** The current normalized baseUrl, or null when unconfigured. */
   getBaseUrl(): string | null {
     return this.baseUrl;
+  }
+
+  /**
+   * The connected Gitea server's version string, from
+   * `GET {baseUrl}/api/v1/version` (response `{ version }`). The outcome is
+   * cached per instance — successes AND failures alike — so the probe runs at
+   * most once per connection (`configure()` clears the cache). Any failure
+   * (unconfigured client, HTTP error, network error, missing `version` field)
+   * resolves to `null` and never throws; `null` means "unknown version",
+   * which the version gate treats as fail-open.
+   */
+  async getServerVersion(): Promise<string | null> {
+    if (this.cachedServerVersion !== undefined) return this.cachedServerVersion;
+    try {
+      const data = await this.request<{ version?: string }>("GET", "/version");
+      // Length guard (audit F4): a hostile version string longer than the
+      // gate's parse cap resolves to null (fail-open) — it must never ride
+      // into the cache, `gitea_status` output, or version-gate messages.
+      this.cachedServerVersion =
+        typeof data?.version === "string" &&
+        data.version.length > 0 &&
+        data.version.length <= MAX_SERVER_VERSION_LENGTH
+          ? data.version
+          : null;
+    } catch {
+      this.cachedServerVersion = null;
+    }
+    return this.cachedServerVersion;
   }
 
   /**
@@ -715,14 +1431,24 @@ export class GiteaClient {
     path: string,
     body: RequestBody | undefined,
     authHeader: string | null,
+    responseKind: "json" | "text" = "json",
   ): Promise<T> {
     // Guard: every API tool enters here through request(), which already checks
     // for the unconfigured state. This assertion exists solely for TypeScript
     // narrowing (this.baseUrl is string | null); it is never reached at runtime
     // unless doRequest is called directly (which never happens).
     if (this.baseUrl === null) throw new NotConfiguredError();
-    const url = new URL(`${this.baseUrl}/api/v1${path}`).href;
-    const headers: Record<string, string> = { Accept: "application/json" };
+    // Path traversal guard (audit M17-F2): reject '.'/'..' segments (raw or
+    // percent-encoded) before URL construction, then confirm the normalized
+    // URL still resolves inside the API base path — a surviving '..' must
+    // never move the request out of /api/v1.
+    assertApiPathHasNoDotSegments(path);
+    const parsedUrl = new URL(`${this.baseUrl}/api/v1${path}`);
+    assertApiUrlWithinBase(parsedUrl, this.baseUrl);
+    const url = parsedUrl.href;
+    const headers: Record<string, string> = {
+      Accept: responseKind === "text" ? "text/plain" : "application/json",
+    };
     if (authHeader) headers["Authorization"] = authHeader;
 
     // Multipart uploads take a dedicated path: the FormData body goes straight
@@ -739,7 +1465,7 @@ export class GiteaClient {
       // comment. The rule stays globally enabled.
       const init: RequestInit = { method, headers, body }; // lgtm[js/file-access-to-http]
       const response = await fetch(url, init);
-      return this.parseResponse<T>(response);
+      return this.parseResponse<T>(response, responseKind);
     }
 
     const init: RequestInit = { method, headers };
@@ -749,13 +1475,18 @@ export class GiteaClient {
     }
 
     const response = await fetch(url, init);
-    return this.parseResponse<T>(response);
+    return this.parseResponse<T>(response, responseKind);
   }
 
   /** Shared non-2xx / 204 / JSON handling for both doRequest paths. */
-  private async parseResponse<T>(response: Response): Promise<T> {
+  private async parseResponse<T>(response: Response, responseKind: "json" | "text" = "json"): Promise<T> {
     if (!response.ok) {
-      const errorText = await response.text().catch(() => "");
+      const errorText = await readBodyText(
+        response,
+        MAX_ERROR_BODY_BYTES,
+        "placeholder",
+        ERROR_BODY_OVERFLOW_PLACEHOLDER,
+      ).catch(() => "");
       throw new GiteaApiError(response.status, response.statusText, errorText);
     }
 
@@ -763,9 +1494,19 @@ export class GiteaClient {
       return undefined as T;
     }
 
-    const text = await response.text();
+    const text = await readBodyText(
+      response,
+      MAX_SUCCESS_BODY_BYTES,
+      "throw",
+      `Gitea API response too large: the body exceeds the ${MAX_SUCCESS_BODY_BYTES} byte cap (status ${response.status}).`,
+    );
     if (!text) {
       return undefined as T;
+    }
+    // Text-mode endpoints (Actions job logs return a plain log blob, not JSON)
+    // hand the body back verbatim — no JSON.parse, no envelope.
+    if (responseKind === "text") {
+      return text as T;
     }
     return JSON.parse(text) as T;
   }
@@ -788,7 +1529,9 @@ export class GiteaClient {
     method: string,
     path: string,
     body?: RequestBody,
+    options?: { responseKind?: "json" | "text" },
   ): Promise<T> {
+    const responseKind = options?.responseKind ?? "json";
     // Single guard point: when unconfigured, throw before any fetch. This
     // covers every API tool including search_issues / list_my_repos which
     // bypass resolve() but still enter request().
@@ -798,11 +1541,11 @@ export class GiteaClient {
     if (activeIdx !== null) {
       const active = this.candidates[activeIdx];
       const scheme = active.activeScheme ?? active.schemes[0];
-      return this.doRequest<T>(method, path, body, buildAuthHeader(active, scheme));
+      return this.doRequest<T>(method, path, body, buildAuthHeader(active, scheme), responseKind);
     }
 
     if (this.candidates.length === 0) {
-      return this.doRequest<T>(method, path, body, null);
+      return this.doRequest<T>(method, path, body, null, responseKind);
     }
 
     let lastError: GiteaApiError | null = null;
@@ -822,6 +1565,7 @@ export class GiteaClient {
           path,
           body,
           buildAuthHeader(candidate, attempt.scheme),
+          responseKind,
         );
         markAttemptSucceeded(this.candidates, attempt.candidateIndex, attempt.scheme);
         return result;
@@ -846,17 +1590,17 @@ export class GiteaClient {
     if (params.limit) searchParams.set("limit", String(params.limit));
 
     const query = searchParams.toString();
-    const path = `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/issues${query ? `?${query}` : ""}`;
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/issues${query ? `?${query}` : ""}`;
     return this.request<Issue[]>("GET", path);
   }
 
   async getIssue(owner: string, repo: string, index: number): Promise<Issue> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${index}`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/issues/${index}`;
     return this.request<Issue>("GET", path);
   }
 
   async createIssue(params: CreateIssueParams): Promise<Issue> {
-    const path = `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/issues`;
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/issues`;
     return this.request<Issue>("POST", path, {
       title: params.title,
       body: params.body,
@@ -868,7 +1612,7 @@ export class GiteaClient {
   }
 
   async updateIssue(params: UpdateIssueParams): Promise<Issue> {
-    const path = `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/issues/${params.index}`;
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/issues/${params.index}`;
     return this.request<Issue>("PATCH", path, {
       title: params.title,
       body: params.body,
@@ -877,11 +1621,14 @@ export class GiteaClient {
       labels: params.labels,
       milestone: params.milestone,
       state: params.state,
+      // Gitea 1.26+ optimistic lock: a stale version fails 409. Older servers
+      // ignore the unknown field, so no version gate applies here.
+      content_version: params.content_version,
     });
   }
 
   async deleteIssue(owner: string, repo: string, index: number): Promise<void> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${index}`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/issues/${index}`;
     return this.request<void>("DELETE", path);
   }
 
@@ -897,6 +1644,24 @@ export class GiteaClient {
     const query = searchParams.toString();
     const path = `/repos/issues/search${query ? `?${query}` : ""}`;
     return this.request<Issue[]>("GET", path);
+  }
+
+  // ── Issue assignees (bulk add/remove, Gitea 1.27.0+) ──
+
+  /**
+   * Bulk-assign users to an issue (POST /issues/{index}/assignees). The
+   * endpoint is shared with pull requests (PR #N == Issue #N). Both methods
+   * return the updated issue JSON.
+   */
+  async addIssueAssignees(owner: string, repo: string, index: number, assignees: string[]): Promise<Issue> {
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/issues/${index}/assignees`;
+    return this.request<Issue>("POST", path, { assignees });
+  }
+
+  /** Bulk-unassign users from an issue (DELETE /issues/{index}/assignees). */
+  async removeIssueAssignees(owner: string, repo: string, index: number, assignees: string[]): Promise<Issue> {
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/issues/${index}/assignees`;
+    return this.request<Issue>("DELETE", path, { assignees });
   }
 
   // ── Issue Dependencies ──
@@ -921,19 +1686,19 @@ export class GiteaClient {
     if (params.limit) searchParams.set("limit", String(params.limit));
 
     const query = searchParams.toString();
-    const path = `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/issues/${params.index}/dependencies${query ? `?${query}` : ""}`;
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/issues/${params.index}/dependencies${query ? `?${query}` : ""}`;
     return this.request<Issue[]>("GET", path);
   }
 
   /** Make `index` depend on (be blocked by) `depIndex`. Returns the target issue. */
   async addIssueDependency(params: IssueDependencyTargetParams): Promise<Issue> {
-    const path = `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/issues/${params.index}/dependencies`;
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/issues/${params.index}/dependencies`;
     return this.request<Issue>("POST", path, this.issueMetaBody(params));
   }
 
   /** Remove the dependency where `index` is blocked by `depIndex`. Returns the target issue. */
   async removeIssueDependency(params: IssueDependencyTargetParams): Promise<Issue> {
-    const path = `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/issues/${params.index}/dependencies`;
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/issues/${params.index}/dependencies`;
     return this.request<Issue>("DELETE", path, this.issueMetaBody(params));
   }
 
@@ -944,19 +1709,19 @@ export class GiteaClient {
     if (params.limit) searchParams.set("limit", String(params.limit));
 
     const query = searchParams.toString();
-    const path = `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/issues/${params.index}/blocks${query ? `?${query}` : ""}`;
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/issues/${params.index}/blocks${query ? `?${query}` : ""}`;
     return this.request<Issue[]>("GET", path);
   }
 
   /** Make `depIndex` be blocked by `index`. Returns the path (blocker) issue. */
   async addIssueBlock(params: IssueDependencyTargetParams): Promise<Issue> {
-    const path = `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/issues/${params.index}/blocks`;
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/issues/${params.index}/blocks`;
     return this.request<Issue>("POST", path, this.issueMetaBody(params));
   }
 
   /** Unblock `depIndex` from being blocked by `index`. Returns the path (blocker) issue. */
   async removeIssueBlock(params: IssueDependencyTargetParams): Promise<Issue> {
-    const path = `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/issues/${params.index}/blocks`;
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/issues/${params.index}/blocks`;
     return this.request<Issue>("DELETE", path, this.issueMetaBody(params));
   }
 
@@ -990,7 +1755,7 @@ export class GiteaClient {
     repo: string,
     index: number,
   ): Promise<Comment[]> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${index}/comments`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/issues/${index}/comments`;
     return this.request<Comment[]>("GET", path);
   }
 
@@ -1000,7 +1765,7 @@ export class GiteaClient {
     index: number,
     body: string,
   ): Promise<Comment> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${index}/comments`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/issues/${index}/comments`;
     return this.request<Comment>("POST", path, { body });
   }
 
@@ -1010,7 +1775,7 @@ export class GiteaClient {
     id: number,
     body: string,
   ): Promise<Comment> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/comments/${id}`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/issues/comments/${id}`;
     return this.request<Comment>("PATCH", path, { body });
   }
 
@@ -1019,7 +1784,7 @@ export class GiteaClient {
     repo: string,
     id: number,
   ): Promise<void> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/comments/${id}`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/issues/comments/${id}`;
     return this.request<void>("DELETE", path);
   }
 
@@ -1038,7 +1803,7 @@ export class GiteaClient {
     file: { data: Uint8Array<ArrayBuffer>; name: string },
     name?: string,
   ): Promise<Attachment> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${index}/assets`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/issues/${index}/assets`;
     const query = new URLSearchParams();
     if (name) query.set("name", name);
     const form = new FormData();
@@ -1052,7 +1817,7 @@ export class GiteaClient {
     repo: string,
     index: number,
   ): Promise<Attachment[]> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${index}/assets`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/issues/${index}/assets`;
     return this.request<Attachment[]>("GET", path);
   }
 
@@ -1062,7 +1827,7 @@ export class GiteaClient {
     index: number,
     attachmentId: number,
   ): Promise<Attachment> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${index}/assets/${attachmentId}`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/issues/${index}/assets/${attachmentId}`;
     return this.request<Attachment>("GET", path);
   }
 
@@ -1073,7 +1838,7 @@ export class GiteaClient {
     attachmentId: number,
     name: string,
   ): Promise<Attachment> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${index}/assets/${attachmentId}`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/issues/${index}/assets/${attachmentId}`;
     return this.request<Attachment>("PATCH", path, { name });
   }
 
@@ -1083,7 +1848,7 @@ export class GiteaClient {
     index: number,
     attachmentId: number,
   ): Promise<void> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${index}/assets/${attachmentId}`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/issues/${index}/assets/${attachmentId}`;
     return this.request<void>("DELETE", path);
   }
 
@@ -1098,7 +1863,7 @@ export class GiteaClient {
     file: { data: Uint8Array<ArrayBuffer>; name: string },
     name?: string,
   ): Promise<Attachment> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/comments/${commentId}/assets`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/issues/comments/${commentId}/assets`;
     const query = new URLSearchParams();
     if (name) query.set("name", name);
     const form = new FormData();
@@ -1118,12 +1883,12 @@ export class GiteaClient {
     if (limit) searchParams.set("limit", String(limit));
 
     const query = searchParams.toString();
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/labels${query ? `?${query}` : ""}`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/labels${query ? `?${query}` : ""}`;
     return this.request<Label[]>("GET", path);
   }
 
   async createLabel(params: CreateLabelParams): Promise<Label> {
-    const path = `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/labels`;
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/labels`;
     return this.request<Label>("POST", path, {
       name: params.name,
       color: params.color,
@@ -1132,7 +1897,7 @@ export class GiteaClient {
   }
 
   async updateLabel(params: UpdateLabelParams): Promise<Label> {
-    const path = `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/labels/${params.id}`;
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/labels/${params.id}`;
     return this.request<Label>("PATCH", path, {
       name: params.name,
       color: params.color,
@@ -1141,7 +1906,7 @@ export class GiteaClient {
   }
 
   async deleteLabel(owner: string, repo: string, id: number): Promise<void> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/labels/${id}`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/labels/${id}`;
     return this.request<void>("DELETE", path);
   }
 
@@ -1151,7 +1916,7 @@ export class GiteaClient {
     index: number,
     labels: string[],
   ): Promise<Label[]> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${index}/labels`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/issues/${index}/labels`;
 
     const current = await this.request<Label[]>("GET", path);
     const existingNames = new Set(current.map((l) => l.name));
@@ -1178,7 +1943,7 @@ export class GiteaClient {
     index: number,
     id: number,
   ): Promise<void> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${index}/labels/${id}`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/issues/${index}/labels/${id}`;
     return this.request<void>("DELETE", path);
   }
 
@@ -1188,7 +1953,7 @@ export class GiteaClient {
     index: number,
     labels: string[],
   ): Promise<Label[]> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${index}/labels`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/issues/${index}/labels`;
     return this.request<Label[]>("PUT", path, { labels });
   }
 
@@ -1197,7 +1962,7 @@ export class GiteaClient {
     repo: string,
     index: number,
   ): Promise<void> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${index}/labels`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/issues/${index}/labels`;
     return this.request<void>("DELETE", path);
   }
 
@@ -1214,7 +1979,7 @@ export class GiteaClient {
     if (limit) searchParams.set("limit", String(limit));
 
     const query = searchParams.toString();
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/milestones${query ? `?${query}` : ""}`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/milestones${query ? `?${query}` : ""}`;
     return this.request<Milestone[]>("GET", path);
   }
 
@@ -1223,12 +1988,12 @@ export class GiteaClient {
     repo: string,
     id: number,
   ): Promise<Milestone> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/milestones/${id}`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/milestones/${id}`;
     return this.request<Milestone>("GET", path);
   }
 
   async createMilestone(params: CreateMilestoneParams): Promise<Milestone> {
-    const path = `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/milestones`;
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/milestones`;
     return this.request<Milestone>("POST", path, {
       title: params.title,
       description: params.description,
@@ -1237,7 +2002,7 @@ export class GiteaClient {
   }
 
   async updateMilestone(params: UpdateMilestoneParams): Promise<Milestone> {
-    const path = `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/milestones/${params.id}`;
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/milestones/${params.id}`;
     return this.request<Milestone>("PATCH", path, {
       title: params.title,
       description: params.description,
@@ -1251,7 +2016,7 @@ export class GiteaClient {
     repo: string,
     id: number,
   ): Promise<void> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/milestones/${id}`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/milestones/${id}`;
     return this.request<void>("DELETE", path);
   }
 
@@ -1271,46 +2036,50 @@ export class GiteaClient {
     if (params.limit) searchParams.set("limit", String(params.limit));
 
     const query = searchParams.toString();
-    const path = `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/topics${query ? `?${query}` : ""}`;
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/topics${query ? `?${query}` : ""}`;
     return this.request<TopicList>("GET", path);
   }
 
   async replaceTopics(params: ReplaceTopicsParams): Promise<TopicList> {
-    const path = `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/topics`;
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/topics`;
     return this.request<TopicList>("PUT", path, { topics: params.topics });
   }
 
   async addTopic(owner: string, repo: string, topic: string): Promise<void> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/topics/${encodeURIComponent(topic)}`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/topics/${encodePathSegment(topic, "topic")}`;
     return this.request<void>("PUT", path);
   }
 
   async removeTopic(owner: string, repo: string, topic: string): Promise<void> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/topics/${encodeURIComponent(topic)}`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/topics/${encodePathSegment(topic, "topic")}`;
     return this.request<void>("DELETE", path);
   }
 
   async listPullRequests(params: ListPullRequestsParams): Promise<PullRequest[]> {
     const searchParams = new URLSearchParams();
-    if (params.state) searchParams.set("state", params.state);
+    // State is ALWAYS sent explicitly: Gitea 29.0 changed the server-side
+    // default from "all" to "open" when state is omitted
+    // (go-gitea/gitea#40078), so an omitted state would return different sets
+    // across versions. "open" matches the schema default on every version.
+    searchParams.set("state", params.state ?? "open");
     if (params.labels) searchParams.set("labels", params.labels);
     if (params.sort) searchParams.set("sort", params.sort);
     if (params.milestone) searchParams.set("milestone", String(params.milestone));
     if (params.page) searchParams.set("page", String(params.page));
     if (params.limit) searchParams.set("limit", String(params.limit));
 
-    const query = searchParams.toString();
-    const path = `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/pulls${query ? `?${query}` : ""}`;
+    // `state` above is always set, so the query string is never empty.
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/pulls?${searchParams.toString()}`;
     return this.request<PullRequest[]>("GET", path);
   }
 
   async getPullRequest(owner: string, repo: string, index: number): Promise<PullRequest> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${index}`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/pulls/${index}`;
     return this.request<PullRequest>("GET", path);
   }
 
   async createPullRequest(params: CreatePullRequestParams): Promise<PullRequest> {
-    const path = `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/pulls`;
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/pulls`;
     return this.request<PullRequest>("POST", path, {
       title: params.title,
       body: params.body,
@@ -1324,7 +2093,7 @@ export class GiteaClient {
   }
 
   async updatePullRequest(params: UpdatePullRequestParams): Promise<PullRequest> {
-    const path = `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/pulls/${params.index}`;
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/pulls/${params.index}`;
     return this.request<PullRequest>("PATCH", path, {
       title: params.title,
       body: params.body,
@@ -1334,11 +2103,12 @@ export class GiteaClient {
       labels: params.labels,
       milestone: params.milestone,
       state: params.state,
+      content_version: params.content_version,
     });
   }
 
   async isPullMerged(owner: string, repo: string, index: number): Promise<boolean> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${index}/merge`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/pulls/${index}/merge`;
     try {
       await this.request<void>("GET", path);
       return true;
@@ -1351,11 +2121,11 @@ export class GiteaClient {
   }
 
   async mergePullRequest(params: MergePullRequestParams): Promise<void> {
-    const path = `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/pulls/${params.index}/merge`;
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/pulls/${params.index}/merge`;
     return this.request<void>("POST", path, {
       Do: params.Do,
-      MergeTitleField: params.MergeTitleField,
-      MergeMessageField: params.MergeMessageField,
+      MergeTitleField: params.mergeTitle ?? params.MergeTitleField,
+      MergeMessageField: params.mergeMessage ?? params.MergeMessageField,
       SHA: params.SHA,
     });
   }
@@ -1372,7 +2142,7 @@ export class GiteaClient {
     if (limit) searchParams.set("limit", String(limit));
 
     const query = searchParams.toString();
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${index}/commits${query ? `?${query}` : ""}`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/pulls/${index}/commits${query ? `?${query}` : ""}`;
     return this.request<PullCommit[]>("GET", path);
   }
 
@@ -1388,8 +2158,143 @@ export class GiteaClient {
     if (limit) searchParams.set("limit", String(limit));
 
     const query = searchParams.toString();
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${index}/files${query ? `?${query}` : ""}`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/pulls/${index}/files${query ? `?${query}` : ""}`;
     return this.request<PullFile[]>("GET", path);
+  }
+
+  // ── Branches ──
+
+  async listBranches(params: ListBranchesParams): Promise<Branch[]> {
+    const searchParams = new URLSearchParams();
+    if (params.page) searchParams.set("page", String(params.page));
+    if (params.limit) searchParams.set("limit", String(params.limit));
+
+    const query = searchParams.toString();
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/branches${query ? `?${query}` : ""}`;
+    return this.request<Branch[]>("GET", path);
+  }
+
+  async getBranch(owner: string, repo: string, branch: string): Promise<Branch> {
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/branches/${encodePathSegment(branch, "branch")}`;
+    return this.request<Branch>("GET", path);
+  }
+
+  async createBranch(params: CreateBranchParams): Promise<Branch> {
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/branches`;
+    return this.request<Branch>("POST", path, {
+      new_branch_name: params.new_branch_name,
+      old_branch_name: params.old_branch_name,
+    });
+  }
+
+  async deleteBranch(owner: string, repo: string, branch: string): Promise<void> {
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/branches/${encodePathSegment(branch, "branch")}`;
+    return this.request<void>("DELETE", path);
+  }
+
+  async compareCommits(params: CompareCommitsParams): Promise<Compare> {
+    // The basehead is ONE path segment: base...head joined by a literal
+    // `...`. Each side is percent-encoded separately so slash-containing
+    // branch names stay inside their own side of the separator.
+    const basehead = `${encodePathSegment(params.base, "base")}...${encodePathSegment(params.head, "head")}`;
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/compare/${basehead}`;
+    return this.request<Compare>("GET", path);
+  }
+
+  // ── Pull request reviews ──
+
+  /**
+   * Public review event → Gitea wire value. Gitea's CreatePullReview API
+   * spells approval `APPROVED` (the same word as the review STATE it later
+   * reports), while the tool surface follows GitHub convention with
+   * `APPROVE`; the other two events already match the wire vocabulary.
+   */
+  private static wireReviewEvent(event: CreatePullReviewParams["event"]): string {
+    return event === "APPROVE" ? "APPROVED" : event;
+  }
+
+  /** Map a review comment's `line`/`side` onto Gitea's position fields. */
+  private static wireReviewComment(comment: CreatePullReviewCommentParams): {
+    path: string;
+    body: string;
+    new_position?: number;
+    old_position?: number;
+  } {
+    const onOld = comment.side === "old";
+    return {
+      path: comment.path,
+      body: comment.body,
+      new_position: onOld ? undefined : comment.line,
+      old_position: onOld ? comment.line : undefined,
+    };
+  }
+
+  async listPullReviews(params: ListPullReviewsParams): Promise<PullReview[]> {
+    const searchParams = new URLSearchParams();
+    if (params.page) searchParams.set("page", String(params.page));
+    if (params.limit) searchParams.set("limit", String(params.limit));
+
+    const query = searchParams.toString();
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/pulls/${params.index}/reviews${query ? `?${query}` : ""}`;
+    return this.request<PullReview[]>("GET", path);
+  }
+
+  async getPullReview(owner: string, repo: string, index: number, id: number): Promise<PullReview> {
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/pulls/${index}/reviews/${id}`;
+    return this.request<PullReview>("GET", path);
+  }
+
+  async createPullReview(params: CreatePullReviewParams): Promise<PullReview> {
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/pulls/${params.index}/reviews`;
+    const body: Record<string, unknown> = {
+      event: GiteaClient.wireReviewEvent(params.event),
+      body: params.body,
+      commit_id: params.commit_id,
+    };
+    if (params.comments && params.comments.length > 0) {
+      body.comments = params.comments.map((c) => GiteaClient.wireReviewComment(c));
+    }
+    return this.request<PullReview>("POST", path, body);
+  }
+
+  async updatePullReview(params: UpdatePullReviewParams): Promise<PullReview> {
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/pulls/${params.index}/reviews/${params.id}`;
+    return this.request<PullReview>("PUT", path, { body: params.body });
+  }
+
+  /**
+   * Resolve or un-resolve a review comment thread. Gitea spells the two
+   * directions as sibling endpoints under the global comment id
+   * (`/pulls/comments/{id}/resolve|unresolve`, Gitea >= 1.26); `index` rides
+   * along for the GitLab mirror only.
+   */
+  async resolveReviewComment(params: ResolveReviewCommentParams): Promise<void> {
+    const action = params.resolved ? "resolve" : "unresolve";
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/pulls/comments/${params.id}/${action}`;
+    return this.request<void>("POST", path);
+  }
+
+  async replyReviewComment(params: ReplyReviewCommentParams): Promise<PullReviewComment> {
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/pulls/${params.index}/comments/${params.id}/replies`;
+    return this.request<PullReviewComment>("POST", path, { body: params.body });
+  }
+
+  /**
+   * List every review comment of a pull request (excluding pending reviews'
+   * drafts). This PR-wide listing is the id-discovery entry for
+   * `resolveReviewComment` / `replyReviewComment`, whose comment ids have no
+   * other listing source. The endpoint shipped in Gitea 29.0 (`GET
+   * /pulls/{index}/comments`, `repoListPullReviewComments`); older instances
+   * 404 here and are answered by the version gate instead.
+   */
+  async listPullReviewComments(params: ListPullReviewCommentsParams): Promise<PullReviewComment[]> {
+    const searchParams = new URLSearchParams();
+    if (params.page) searchParams.set("page", String(params.page));
+    if (params.limit) searchParams.set("limit", String(params.limit));
+
+    const query = searchParams.toString();
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/pulls/${params.index}/comments${query ? `?${query}` : ""}`;
+    return this.request<PullReviewComment[]>("GET", path);
   }
 
   // ── Actions ──
@@ -1405,28 +2310,56 @@ export class GiteaClient {
     if (params.limit) searchParams.set("limit", String(params.limit));
 
     const query = searchParams.toString();
-    const path = `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/actions/runs${query ? `?${query}` : ""}`;
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/actions/runs${query ? `?${query}` : ""}`;
     return this.request<ActionWorkflowRunsResponse>("GET", path);
   }
 
   async getActionRun(owner: string, repo: string, runId: number): Promise<ActionWorkflowRun> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs/${runId}`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/actions/runs/${runId}`;
     return this.request<ActionWorkflowRun>("GET", path);
   }
 
   async cancelActionRun(owner: string, repo: string, runId: number): Promise<void> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs/${runId}/cancel`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/actions/runs/${runId}/cancel`;
     return this.request<void>("POST", path);
   }
 
   async rerunActionRun(owner: string, repo: string, runId: number): Promise<ActionWorkflowRun | undefined> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs/${runId}/rerun`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/actions/runs/${runId}/rerun`;
     return this.request<ActionWorkflowRun | undefined>("POST", path);
   }
 
   async rerunActionRunFailedJobs(owner: string, repo: string, runId: number): Promise<void> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs/${runId}/rerun-failed-jobs`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/actions/runs/${runId}/rerun-failed-jobs`;
     return this.request<void>("POST", path);
+  }
+
+  /** List the jobs of one workflow run (Gitea 1.25.0+). */
+  async listWorkflowJobs(params: ListWorkflowJobsParams): Promise<ActionWorkflowJobsResponse> {
+    const searchParams = new URLSearchParams();
+    if (params.status) searchParams.set("status", params.status);
+    if (params.page) searchParams.set("page", String(params.page));
+    if (params.limit) searchParams.set("limit", String(params.limit));
+
+    const query = searchParams.toString();
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/actions/runs/${params.runId}/jobs${query ? `?${query}` : ""}`;
+    return this.request<ActionWorkflowJobsResponse>("GET", path);
+  }
+
+  /**
+   * Fetch one job's logs (Gitea 1.24.0+). The endpoint answers with a plain
+   * text log blob — NOT JSON — so the response is requested in text mode and
+   * handed back verbatim.
+   */
+  async getWorkflowJobLogs(owner: string, repo: string, jobId: number): Promise<string> {
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/actions/jobs/${jobId}/logs`;
+    return this.request<string>("GET", path, undefined, { responseKind: "text" });
+  }
+
+  /** Permanently delete one workflow run and its jobs/logs (Gitea 1.25.0+, 204). */
+  async deleteWorkflowRun(owner: string, repo: string, runId: number): Promise<void> {
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/actions/runs/${runId}`;
+    return this.request<void>("DELETE", path);
   }
 
   // ── Releases ──
@@ -1439,22 +2372,22 @@ export class GiteaClient {
     if (params.limit) searchParams.set("limit", String(params.limit));
 
     const query = searchParams.toString();
-    const path = `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/releases${query ? `?${query}` : ""}`;
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/releases${query ? `?${query}` : ""}`;
     return this.request<Release[]>("GET", path);
   }
 
   async getRelease(owner: string, repo: string, id: number): Promise<Release> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases/${id}`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/releases/${id}`;
     return this.request<Release>("GET", path);
   }
 
   async getReleaseByTag(owner: string, repo: string, tag: string): Promise<Release> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases/tags/${encodeURIComponent(tag)}`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/releases/tags/${encodePathSegment(tag, "tag")}`;
     return this.request<Release>("GET", path);
   }
 
   async createRelease(params: CreateReleaseParams): Promise<Release> {
-    const path = `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/releases`;
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/releases`;
     return this.request<Release>("POST", path, {
       tag_name: params.tag_name,
       name: params.name,
@@ -1466,7 +2399,7 @@ export class GiteaClient {
   }
 
   async updateRelease(params: UpdateReleaseParams): Promise<Release> {
-    const path = `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/releases/${params.id}`;
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/releases/${params.id}`;
     return this.request<Release>("PATCH", path, {
       tag_name: params.tag_name,
       name: params.name,
@@ -1478,19 +2411,19 @@ export class GiteaClient {
   }
 
   async deleteRelease(owner: string, repo: string, id: number): Promise<void> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases/${id}`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/releases/${id}`;
     return this.request<void>("DELETE", path);
   }
 
   // ── Repository ──
 
   async getRepo(owner: string, repo: string): Promise<Repo> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}`;
     return this.request<Repo>("GET", path);
   }
 
   async updateRepo(params: UpdateRepoParams): Promise<Repo> {
-    const path = `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}`;
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}`;
     return this.request<Repo>("PATCH", path, {
       name: params.name,
       description: params.description,
@@ -1498,6 +2431,36 @@ export class GiteaClient {
       private: params.private,
       default_branch: params.default_branch,
     });
+  }
+
+  /**
+   * Fork a repository into the authenticated user's namespace (or `organization`
+   * when given), optionally renaming it with `name`. Gitea may answer 202 —
+   * fork creation is asynchronous server-side — and the returned Repository
+   * (possibly the placeholder body) carries the fork's owner/name and clone URLs.
+   *
+   * Already-forked handling: Gitea rejects a duplicate fork with 409 (or 422 on
+   * some versions). Both statuses are keyed off `GiteaApiError.status` (never a
+   * message substring, AGENTS.md §2.3) and fall back to a GET of the expected
+   * fork (`GET /repos/{targetOwner}/{forkName}`), so the tool returns the
+   * existing fork deterministically instead of an opaque API error.
+   */
+  async forkRepository(params: ForkRepoParams): Promise<Repo> {
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/forks`;
+    try {
+      return await this.request<Repo>("POST", path, {
+        name: params.name,
+        organization: params.organization,
+      });
+    } catch (err) {
+      if (err instanceof GiteaApiError && (err.status === 409 || err.status === 422)) {
+        const forkName = params.name ?? params.repo;
+        const targetOwner =
+          params.organization ?? (await this.request<User>("GET", "/user")).login;
+        return this.getRepo(targetOwner, forkName);
+      }
+      throw err;
+    }
   }
 
   // ── Wiki ──
@@ -1522,18 +2485,18 @@ export class GiteaClient {
     if (params.limit) searchParams.set("limit", String(params.limit));
 
     const query = searchParams.toString();
-    const path = `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/wiki/pages${query ? `?${query}` : ""}`;
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/wiki/pages${query ? `?${query}` : ""}`;
     return this.request<WikiPageMeta[]>("GET", path);
   }
 
   async getWikiPage(owner: string, repo: string, pageName: string): Promise<WikiPage> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/wiki/page/${encodeURIComponent(pageName)}`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/wiki/page/${encodePathSegment(pageName, "pageName")}`;
     const raw = await this.request<WikiPageResponse>("GET", path);
     return GiteaClient.decodeWikiPage(raw);
   }
 
   async createWikiPage(params: CreateWikiPageParams): Promise<WikiPage> {
-    const path = `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/wiki/new`;
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/wiki/new`;
     const raw = await this.request<WikiPageResponse>("POST", path, {
       title: params.title,
       content_base64: Buffer.from(params.content, "utf-8").toString("base64"),
@@ -1543,7 +2506,7 @@ export class GiteaClient {
   }
 
   async updateWikiPage(params: UpdateWikiPageParams): Promise<WikiPage> {
-    const path = `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/wiki/page/${encodeURIComponent(params.pageName)}`;
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/wiki/page/${encodePathSegment(params.pageName, "pageName")}`;
     const raw = await this.request<WikiPageResponse>("PATCH", path, {
       title: params.title,
       content_base64:
@@ -1556,7 +2519,7 @@ export class GiteaClient {
   }
 
   async deleteWikiPage(owner: string, repo: string, pageName: string): Promise<void> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/wiki/page/${encodeURIComponent(pageName)}`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/wiki/page/${encodePathSegment(pageName, "pageName")}`;
     return this.request<void>("DELETE", path);
   }
 
@@ -1570,36 +2533,131 @@ export class GiteaClient {
     if (page) searchParams.set("page", String(page));
 
     const query = searchParams.toString();
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/wiki/revisions/${encodeURIComponent(pageName)}${query ? `?${query}` : ""}`;
+    const path = `/repos/${encodePathSegment(owner, "owner")}/${encodePathSegment(repo, "repo")}/wiki/revisions/${encodePathSegment(pageName, "pageName")}${query ? `?${query}` : ""}`;
     return this.request<WikiRevisionList>("GET", path);
   }
 
-  // ── Projects (placeholder — no HTTP) ──
+  // ── Projects ──
 
   /**
-   * Always returns an empty list. Gitea does not yet ship a REST API for
-   * repository project boards (go-gitea/gitea#36824), so rather than calling a
-   * nonexistent endpoint we return `[]` locally. The day the upstream API
-   * lands, wiring the real call is a one-line change inside this method — no
-   * contract churn for callers.
+   * List a repository's project boards (`GET /repos/{owner}/{repo}/projects`,
+   * live since Gitea 28.0.0). Paginated; `state` filters open/closed/all.
    */
-  async listProjects(_params: ListProjectsParams): Promise<Project[]> {
-    return [];
+  async listProjects(params: ListProjectsParams): Promise<Project[]> {
+    const searchParams = new URLSearchParams();
+    if (params.state) searchParams.set("state", params.state);
+    if (params.page) searchParams.set("page", String(params.page));
+    if (params.limit) searchParams.set("limit", String(params.limit));
+
+    const query = searchParams.toString();
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/projects${query ? `?${query}` : ""}`;
+    return this.request<Project[]>("GET", path);
+  }
+
+  /** Get one project board by `id` (`GET /repos/{owner}/{repo}/projects/{id}`). */
+  async getProject(params: GetProjectParams): Promise<Project> {
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/projects/${params.id}`;
+    return this.request<Project>("GET", path);
+  }
+
+  // ── Repository contents & code search ──
+
+  /**
+   * Read a file, directory listing, symlink, or submodule entry
+   * (`GET /repos/{owner}/{repo}/contents/{filepath}?ref=` — the endpoint
+   * predates the 1.22 support floor, so no version gate applies). For file
+   * entries the API's base64 payload is decoded, so `content` is plain text;
+   * a `filepath` naming a directory returns the metadata-only entry array.
+   *
+   * Path segments are encoded separately so slashes inside `filepath` stay
+   * literal separators — every Gitea version routes `/contents/a/b` the same
+   * way, while a fully-encoded `%2F` only works on newer routers. Each
+   * segment also rejects '.'/'..' (percent-encoded variants included), so a
+   * `filepath` cannot traverse out of the contents endpoint (audit M17-F2).
+   */
+  async getFileContents(params: GetFileContentsParams): Promise<ContentsEntry | ContentsEntry[]> {
+    const encodedPath = encodeFilePathSegments(params.filepath, "filepath");
+    const searchParams = new URLSearchParams();
+    if (params.ref) searchParams.set("ref", params.ref);
+
+    const query = searchParams.toString();
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/contents/${encodedPath}${query ? `?${query}` : ""}`;
+    const raw = await this.request<ContentsEntry | ContentsEntry[]>("GET", path);
+    if (Array.isArray(raw)) return raw;
+    return GiteaClient.decodeContentsEntry(raw);
+  }
+
+  /** Decode a file entry's base64 payload into plain text (wiki-page pattern). */
+  private static decodeContentsEntry(raw: ContentsEntry): ContentsEntry {
+    if (raw.encoding !== "base64" || raw.content === null || raw.content === undefined) {
+      return raw;
+    }
+    return { ...raw, content: Buffer.from(raw.content, "base64").toString("utf-8"), encoding: undefined };
   }
 
   /**
-   * Always reports "not found" for the requested project. Gitea does not yet
-   * ship a REST API for repository project boards (go-gitea/gitea#36824), so
-   * the project cannot exist from the API's perspective. The thrown error
-   * carries HTTP 404 semantics — the same way `getIssue` surfaces a missing
-   * issue — so MCP clients see a consistent not-found signal. When the upstream
-   * API lands, replace the body with a real `this.request` call.
+   * Search one repository's code (`GET /repos/{owner}/{repo}/code/search`,
+   * Gitea 29.0.0). Gitea 29.0 also ships a global `GET /search/code`, but the
+   * repo-scoped endpoint is the one this tool binds: it keeps `owner`/`repo`
+   * as the tool family's addressing model and needs no qualifier parsing.
    */
-  async getProject(params: GetProjectParams): Promise<Project> {
-    throw new GiteaApiError(
-      404,
-      "Not Found",
-      `project ${params.id} not found in ${params.owner}/${params.repo} — Gitea has no projects REST API yet (go-gitea/gitea#36824)`,
-    );
+  async searchCode(params: SearchCodeParams): Promise<CodeSearchResults> {
+    const searchParams = new URLSearchParams();
+    searchParams.set("q", params.q);
+    if (params.ref) searchParams.set("ref", params.ref);
+    if (params.page) searchParams.set("page", String(params.page));
+    if (params.limit) searchParams.set("limit", String(params.limit));
+
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/code/search?${searchParams.toString()}`;
+    return this.request<CodeSearchResults>("GET", path);
+  }
+
+  // ── Commit maintenance (cherry-pick / revert / merge queue) ──
+
+  /**
+   * Cherry-pick a commit onto a branch
+   * (`POST /repos/{owner}/{repo}/commits/{sha}/cherry-pick`, Gitea 29.0.0) —
+   * a server-side API operation, no local git involved. Returns the written
+   * commit; `dry_run: true` only checks applicability (204, empty body).
+   */
+  async cherryPickCommit(params: CherryPickCommitParams): Promise<CommitWriteResult> {
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/commits/${encodePathSegment(params.sha, "sha")}/cherry-pick`;
+    return this.request<CommitWriteResult>("POST", path, GiteaClient.cherryPickBody(params));
+  }
+
+  /**
+   * Revert a commit on a branch
+   * (`POST /repos/{owner}/{repo}/commits/{sha}/revert`, Gitea 29.0.0) — the
+   * server-side counterpart of cherry-pick, sharing its options shape.
+   */
+  async revertCommit(params: RevertCommitParams): Promise<CommitWriteResult> {
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/commits/${encodePathSegment(params.sha, "sha")}/revert`;
+    return this.request<CommitWriteResult>("POST", path, GiteaClient.cherryPickBody(params));
+  }
+
+  /** Map `CherryPickCommitParams` onto Gitea's `CherryPickOptions` wire body. */
+  private static cherryPickBody(params: CherryPickCommitParams): Record<string, unknown> {
+    return {
+      branch: params.branch,
+      new_branch: params.new_branch,
+      message: params.message,
+      dry_run: params.dry_run,
+      force_push: params.force_push,
+      signoff: params.signoff,
+      author: params.author,
+      committer: params.committer,
+      dates: params.dates,
+    };
+  }
+
+  /**
+   * Get the merge queue entry of a pull request
+   * (`GET /repos/{owner}/{repo}/pulls/{index}/merge-queue`, Gitea 29.0.0) —
+   * position, state, and base branch of an enqueued pull request. A 404 also
+   * results when the repo has merge queues disabled.
+   */
+  async listMergeQueue(params: ListMergeQueueParams): Promise<MergeQueueEntry> {
+    const path = `/repos/${encodePathSegment(params.owner, "owner")}/${encodePathSegment(params.repo, "repo")}/pulls/${params.index}/merge-queue`;
+    return this.request<MergeQueueEntry>("GET", path);
   }
 }

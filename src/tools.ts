@@ -37,6 +37,37 @@ export const UpdateIssueSchema = z.object({
   labels: z.array(z.number()).optional().describe("List of label IDs"),
   milestone: z.number().optional().describe("Milestone ID"),
   state: z.enum(["open", "closed"]).optional().describe("Issue state"),
+  content_version: z
+    .number()
+    .int()
+    .optional()
+    .describe(
+      "Optimistic-lock version for the body edit: pass the `content_version` value from the last get_issue response. The edit fails with HTTP 409 when the issue changed since that read. Requires Gitea 1.26+ — older servers ignore this field and the edit applies unconditionally",
+    ),
+});
+
+// ── Issue assignees (bulk add/remove) ──
+// Gitea 1.27.0 added POST/DELETE /repos/{owner}/{repo}/issues/{index}/assignees;
+// the endpoint is shared by issues and pull requests (PR #N == Issue #N).
+
+export const AddIssueAssigneesSchema = z.object({
+  owner: z.string().optional().describe("Repository owner (defaults to GITEA_DEFAULT_OWNER)"),
+  repo: z.string().optional().describe("Repository name (defaults to GITEA_DEFAULT_REPO)"),
+  index: z.number().int().min(1).describe("Issue number (a pull request number works too — PR #N == Issue #N)"),
+  assignees: z
+    .array(z.string())
+    .min(1)
+    .describe("Usernames to assign in addition to the current assignees (users must have repo access; unknown or unauthorized names fail 422)"),
+});
+
+export const RemoveIssueAssigneesSchema = z.object({
+  owner: z.string().optional().describe("Repository owner (defaults to GITEA_DEFAULT_OWNER)"),
+  repo: z.string().optional().describe("Repository name (defaults to GITEA_DEFAULT_REPO)"),
+  index: z.number().int().min(1).describe("Issue number (a pull request number works too — PR #N == Issue #N)"),
+  assignees: z
+    .array(z.string())
+    .min(1)
+    .describe("Usernames to unassign (names not currently assigned are ignored by the server)"),
 });
 
 export const DeleteIssueSchema = z.object({
@@ -198,8 +229,8 @@ export const AddIssueDependencySchema = z.object({
   repo: z.string().optional().describe("Repository name of the issue that will be blocked / gain the dependency (defaults to GITEA_DEFAULT_REPO)"),
   index: z.number().int().min(1).describe("Issue number that will gain the dependency (the dependent / blocked issue)"),
   dep_index: z.number().int().min(1).describe("Issue number of the dependency to add (the blocker)"),
-  dep_owner: z.string().optional().describe("Repository owner of the dependency issue (defaults to the same owner as `owner`; cross-repo dependencies require the instance to enable AllowCrossRepositoryDependencies)"),
-  dep_repo: z.string().optional().describe("Repository name of the dependency issue (defaults to the same repo as `repo`; cross-repo dependencies require the instance to enable AllowCrossRepositoryDependencies)"),
+  dep_owner: z.string().optional().describe("Repository owner of the dependency issue (defaults to the same owner as `owner`; cross-repo dependencies require the instance to enable AllowCrossRepositoryDependencies, and on recent Gitea versions they are additionally restricted to the same owner by default)"),
+  dep_repo: z.string().optional().describe("Repository name of the dependency issue (defaults to the same repo as `repo`; cross-repo dependencies require the instance to enable AllowCrossRepositoryDependencies, and on recent Gitea versions they are additionally restricted to the same owner by default)"),
 });
 
 export const RemoveIssueDependencySchema = z.object({
@@ -224,8 +255,8 @@ export const AddIssueBlockSchema = z.object({
   repo: z.string().optional().describe("Repository name of the issue that will block the other (defaults to GITEA_DEFAULT_REPO)"),
   index: z.number().int().min(1).describe("Issue number that will block the dependency (the blocker)"),
   dep_index: z.number().int().min(1).describe("Issue number to block (it becomes dependent on `index`; the blocked issue)"),
-  dep_owner: z.string().optional().describe("Repository owner of the issue to block (defaults to the same owner as `owner`; cross-repo dependencies require the instance to enable AllowCrossRepositoryDependencies)"),
-  dep_repo: z.string().optional().describe("Repository name of the issue to block (defaults to the same repo as `repo`; cross-repo dependencies require the instance to enable AllowCrossRepositoryDependencies)"),
+  dep_owner: z.string().optional().describe("Repository owner of the issue to block (defaults to the same owner as `owner`; cross-repo blocks require the instance to enable AllowCrossRepositoryDependencies, and on recent Gitea versions they are additionally restricted to the same owner by default)"),
+  dep_repo: z.string().optional().describe("Repository name of the issue to block (defaults to the same repo as `repo`; cross-repo blocks require the instance to enable AllowCrossRepositoryDependencies, and on recent Gitea versions they are additionally restricted to the same owner by default)"),
 });
 
 export const RemoveIssueBlockSchema = z.object({
@@ -281,33 +312,109 @@ export const DeleteMilestoneSchema = z.object({
   id: z.number().int().min(1).describe("Milestone ID"),
 });
 
-// ── Projects (placeholder — Gitea has no projects REST API yet) ──
+// ── Projects ──
 
 export const ListProjectsSchema = z.object({
-  owner: z
-    .string()
+  owner: z.string().optional().describe("Repository owner (defaults to GITEA_DEFAULT_OWNER)"),
+  repo: z.string().optional().describe("Repository name (defaults to GITEA_DEFAULT_REPO)"),
+  state: z
+    .enum(["open", "closed", "all"])
     .optional()
-    .describe("Repository owner (defaults to GITEA_DEFAULT_OWNER). Placeholder tool: always returns an empty list — Gitea has no projects REST API yet (go-gitea/gitea#36824)."),
-  repo: z
-    .string()
-    .optional()
-    .describe("Repository name (defaults to GITEA_DEFAULT_REPO). Placeholder tool: always returns an empty list — Gitea has no projects REST API yet (go-gitea/gitea#36824)."),
+    .describe("Project state filter (open, closed, all)"),
+  page: z.number().int().min(1).optional().describe("Page number"),
+  limit: z.number().int().min(1).max(100).optional().describe("Projects per page"),
 });
 
 export const GetProjectSchema = z.object({
-  owner: z
+  owner: z.string().optional().describe("Repository owner (defaults to GITEA_DEFAULT_OWNER)"),
+  repo: z.string().optional().describe("Repository name (defaults to GITEA_DEFAULT_REPO)"),
+  id: z.number().int().min(1).describe("Project ID (from list_projects)"),
+});
+
+// ── Repository contents & code search ──
+
+export const GetFileContentsSchema = z.object({
+  owner: z.string().optional().describe("Repository owner (defaults to GITEA_DEFAULT_OWNER)"),
+  repo: z.string().optional().describe("Repository name (defaults to GITEA_DEFAULT_REPO)"),
+  filepath: z
     .string()
-    .optional()
-    .describe("Repository owner (defaults to GITEA_DEFAULT_OWNER). Placeholder tool: always reports not-found — Gitea has no projects REST API yet (go-gitea/gitea#36824)."),
-  repo: z
-    .string()
-    .optional()
-    .describe("Repository name (defaults to GITEA_DEFAULT_REPO). Placeholder tool: always reports not-found — Gitea has no projects REST API yet (go-gitea/gitea#36824)."),
-  id: z
-    .number()
-    .int()
     .min(1)
-    .describe("Project ID (placeholder — always reports not-found because Gitea has no projects REST API yet)"),
+    .describe("Path of the file, directory, symlink, or submodule inside the repo (e.g. 'src/index.ts', or a directory like 'src' to list its entries)"),
+  ref: z
+    .string()
+    .optional()
+    .describe("Commit/branch/tag name to read from (defaults to the repository's default branch)"),
+});
+
+export const SearchCodeSchema = z.object({
+  owner: z.string().optional().describe("Repository owner (defaults to GITEA_DEFAULT_OWNER)"),
+  repo: z.string().optional().describe("Repository name (defaults to GITEA_DEFAULT_REPO)"),
+  q: z
+    .string()
+    .min(1)
+    .describe("Search query — all terms must occur in a file. Supports \"exact phrases\", /regexp/, and path:DIR; language and repository qualifiers are not supported"),
+  ref: z
+    .string()
+    .optional()
+    .describe("Commit/branch/tag to search (defaults to the repository's default branch)"),
+  page: z.number().int().min(1).optional().describe("Page number"),
+  limit: z.number().int().min(1).max(100).optional().describe("Results per page"),
+});
+
+// ── Commit maintenance ──
+
+export const CherryPickCommitSchema = z.object({
+  owner: z.string().optional().describe("Repository owner (defaults to GITEA_DEFAULT_OWNER)"),
+  repo: z.string().optional().describe("Repository name (defaults to GITEA_DEFAULT_REPO)"),
+  sha: z.string().min(1).describe("SHA of the commit to cherry-pick"),
+  branch: z
+    .string()
+    .optional()
+    .describe("Base branch to apply the commit onto (defaults to the repository's default branch)"),
+  new_branch: z
+    .string()
+    .optional()
+    .describe("Create this branch from `branch` and commit there instead of committing to `branch` directly"),
+  message: z.string().optional().describe("Commit message (a server-composed default when omitted)"),
+  dry_run: z
+    .boolean()
+    .optional()
+    .describe("Check applicability only — nothing is committed; useful before touching a shared branch"),
+  force_push: z
+    .boolean()
+    .optional()
+    .describe("Force-push when the target branch already exists"),
+  signoff: z.boolean().optional().describe("Add a Signed-off-by trailer by the committer"),
+});
+
+export const RevertCommitSchema = z.object({
+  owner: z.string().optional().describe("Repository owner (defaults to GITEA_DEFAULT_OWNER)"),
+  repo: z.string().optional().describe("Repository name (defaults to GITEA_DEFAULT_REPO)"),
+  sha: z.string().min(1).describe("SHA of the commit to revert"),
+  branch: z
+    .string()
+    .optional()
+    .describe("Branch to apply the revert onto (defaults to the repository's default branch)"),
+  new_branch: z
+    .string()
+    .optional()
+    .describe("Create this branch from `branch` and commit the revert there instead of committing to `branch` directly"),
+  message: z.string().optional().describe("Commit message (a server-composed default when omitted)"),
+  dry_run: z
+    .boolean()
+    .optional()
+    .describe("Check applicability only — nothing is committed; useful before touching a shared branch"),
+  force_push: z
+    .boolean()
+    .optional()
+    .describe("Force-push when the target branch already exists"),
+  signoff: z.boolean().optional().describe("Add a Signed-off-by trailer by the committer"),
+});
+
+export const ListMergeQueueSchema = z.object({
+  owner: z.string().optional().describe("Repository owner (defaults to GITEA_DEFAULT_OWNER)"),
+  repo: z.string().optional().describe("Repository name (defaults to GITEA_DEFAULT_REPO)"),
+  index: z.number().int().min(1).describe("Pull request number"),
 });
 
 export const ResolveRepoSchema = z.object({
@@ -367,7 +474,7 @@ export const ConfigureGiteaSchema = z.object({
     .url()
     .optional()
     .describe(
-      "Gitea instance base URL (e.g. https://gitea.example.com). Providing base_url — even unchanged — triggers credential re-discovery for that host. Use this as the 'I just added a git credential, refresh now' idiom.",
+      "Gitea instance base URL (e.g. https://gitea.example.com). Providing base_url — even unchanged — triggers credential re-discovery for that host. Use this as the 'I just added a git credential, refresh now' idiom. Host-agnostic credentials (GITEA_TOKEN env, a bare [gitea] token config section) apply only to the startup host; a different host keeps only host-scoped credentials ([gitea \"<url>\"] token, GITEA_REPO_URL, git credential helpers).",
     ),
   owner: z
     .string()
@@ -393,7 +500,7 @@ export const ConfigureGitlabSchema = z.object({
     .url()
     .optional()
     .describe(
-      "GitLab instance base URL (e.g. https://gitlab.example.com). Providing base_url — even unchanged — triggers credential re-discovery for that host. Use this as the 'I just added a git credential, refresh now' idiom.",
+      "GitLab instance base URL (e.g. https://gitlab.example.com). Providing base_url — even unchanged — triggers credential re-discovery for that host. Use this as the 'I just added a git credential, refresh now' idiom. Host-agnostic credentials (GITLAB_TOKEN env, a bare [gitlab] token config section) apply only to the startup host; a different host keeps only host-scoped credentials ([gitlab \"<url>\"] token, GITLAB_REPO_URL, git credential helpers).",
     ),
   owner: z
     .string()
@@ -416,7 +523,7 @@ export const ConfigureGitlabSchema = z.object({
 export const ListPullRequestsSchema = z.object({
   owner: z.string().optional().describe("Repository owner (defaults to GITEA_DEFAULT_OWNER)"),
   repo: z.string().optional().describe("Repository name (defaults to GITEA_DEFAULT_REPO)"),
-  state: z.enum(["open", "closed", "all"]).optional().default("open").describe("Pull request state filter"),
+  state: z.enum(["open", "closed", "all"]).optional().default("open").describe("Pull request state filter — ALWAYS sent explicitly (defaults to 'open') so the result set is identical on every Gitea version (29.0 changed the server-side default from all to open; pass 'all' for closed and merged PRs)"),
   labels: z.string().optional().describe("Comma-separated label names"),
   sort: z
     .enum(["oldest", "recentupdate", "leastupdate", "mostcomment", "leastcomment", "priority"])
@@ -458,6 +565,13 @@ export const UpdatePullRequestSchema = z.object({
   labels: z.array(z.number()).optional().describe("List of label IDs (REPLACES the entire set)"),
   milestone: z.number().optional().describe("Milestone ID"),
   state: z.enum(["open", "closed"]).optional().describe("Pull request state — 'closed' closes the PR without merging"),
+  content_version: z
+    .number()
+    .int()
+    .optional()
+    .describe(
+      "Optimistic-lock version for the body edit: pass the `content_version` value from the last get_pull_request response (a never-edited PR reports 0 — pass it back unchanged). The edit fails with HTTP 409 when the PR changed since that read. Requires Gitea 1.26+ — older servers ignore this field and the edit applies unconditionally",
+    ),
 });
 
 export const MergePullRequestSchema = z.object({
@@ -467,8 +581,10 @@ export const MergePullRequestSchema = z.object({
   Do: z
     .enum(["merge", "squash", "rebase", "rebase-merge"])
     .describe("Merge strategy: 'merge' (merge commit), 'squash' (single commit), 'rebase' (rebase then fast-forward), 'rebase-merge' (rebase then merge commit)"),
-  MergeTitleField: z.string().optional().describe("Title for the merge commit"),
-  MergeMessageField: z.string().optional().describe("Message body for the merge commit"),
+  merge_title: z.string().optional().describe("Title for the merge commit (preferred alias of MergeTitleField; if both are given merge_title wins)"),
+  merge_message: z.string().optional().describe("Message body for the merge commit (preferred alias of MergeMessageField; if both are given merge_message wins). When omitted the server composes a default whose wording changed in Gitea 29.0 for squash merges — set it explicitly when the exact commit message matters"),
+  MergeTitleField: z.string().optional().describe("Title for the merge commit (Gitea wire field; prefer merge_title)"),
+  MergeMessageField: z.string().optional().describe("Message body for the merge commit (Gitea wire field; prefer merge_message)"),
   SHA: z.string().optional().describe("The expected HEAD SHA of the PR (fails if the branch moved since)"),
 });
 
@@ -494,6 +610,131 @@ export const ListPullFilesSchema = z.object({
   limit: z.number().int().min(1).max(100).optional().describe("Files per page"),
 });
 
+// ── Branches ──
+
+export const ListBranchesSchema = z.object({
+  owner: z.string().optional().describe("Repository owner (defaults to GITEA_DEFAULT_OWNER)"),
+  repo: z.string().optional().describe("Repository name (defaults to GITEA_DEFAULT_REPO)"),
+  page: z.number().int().min(1).optional().describe("Page number"),
+  limit: z.number().int().min(1).max(100).optional().describe("Branches per page"),
+});
+
+export const GetBranchSchema = z.object({
+  owner: z.string().optional().describe("Repository owner (defaults to GITEA_DEFAULT_OWNER)"),
+  repo: z.string().optional().describe("Repository name (defaults to GITEA_DEFAULT_REPO)"),
+  branch: z.string().min(1).describe("Branch name (may contain slashes, e.g. 'feature/login-flow')"),
+});
+
+export const CreateBranchSchema = z.object({
+  owner: z.string().optional().describe("Repository owner (defaults to GITEA_DEFAULT_OWNER)"),
+  repo: z.string().optional().describe("Repository name (defaults to GITEA_DEFAULT_REPO)"),
+  new_branch_name: z.string().min(1).describe("Name of the branch to create"),
+  old_branch_name: z
+    .string()
+    .optional()
+    .describe("Source branch to create the new branch from (must be an existing branch — tags and commit SHAs are rejected; defaults to the repository's default branch)"),
+});
+
+export const DeleteBranchSchema = z.object({
+  owner: z.string().optional().describe("Repository owner (defaults to GITEA_DEFAULT_OWNER)"),
+  repo: z.string().optional().describe("Repository name (defaults to GITEA_DEFAULT_REPO)"),
+  branch: z.string().min(1).describe("Branch name to delete (may contain slashes; the default branch cannot be deleted)"),
+});
+
+export const CompareCommitsSchema = z.object({
+  owner: z.string().optional().describe("Repository owner (defaults to GITEA_DEFAULT_OWNER)"),
+  repo: z.string().optional().describe("Repository name (defaults to GITEA_DEFAULT_REPO)"),
+  base: z.string().describe("Base branch name or commit SHA (the 'from' side of the comparison)"),
+  head: z.string().describe("Head branch name or commit SHA (the 'to' side of the comparison)"),
+});
+
+export const ListPullReviewsSchema = z.object({
+  owner: z.string().optional().describe("Repository owner (defaults to GITEA_DEFAULT_OWNER)"),
+  repo: z.string().optional().describe("Repository name (defaults to GITEA_DEFAULT_REPO)"),
+  index: z.number().int().min(1).describe("Pull request number"),
+  page: z.number().int().min(1).optional().describe("Page number"),
+  limit: z.number().int().min(1).max(100).optional().describe("Reviews per page"),
+});
+
+export const GetPullReviewSchema = z.object({
+  owner: z.string().optional().describe("Repository owner (defaults to GITEA_DEFAULT_OWNER)"),
+  repo: z.string().optional().describe("Repository name (defaults to GITEA_DEFAULT_REPO)"),
+  index: z.number().int().min(1).describe("Pull request number"),
+  id: z.number().int().min(1).describe("Review ID (from list_pull_reviews)"),
+});
+
+export const CreatePullReviewSchema = z.object({
+  owner: z.string().optional().describe("Repository owner (defaults to GITEA_DEFAULT_OWNER)"),
+  repo: z.string().optional().describe("Repository name (defaults to GITEA_DEFAULT_REPO)"),
+  index: z.number().int().min(1).describe("Pull request number"),
+  event: z
+    .enum(["APPROVE", "REQUEST_CHANGES", "COMMENT"])
+    .describe(
+      "Review verdict: 'APPROVE' (sent to Gitea as its wire value 'APPROVED', so returned reviews show state 'APPROVED'), 'REQUEST_CHANGES', or a plain 'COMMENT' review",
+    ),
+  body: z.string().optional().describe("Review summary text (Markdown) — the top-level verdict message"),
+  commit_id: z.string().optional().describe("HEAD commit SHA the review targets (pins the review to that commit)"),
+  comments: z
+    .array(
+      z.object({
+        path: z
+          .string()
+          .describe("File path as listed by list_pull_files — the comment is pinned to this file's diff"),
+        line: z
+          .number()
+          .int()
+          .min(1)
+          .optional()
+          .describe("Line number in the NEW file version the comment anchors to (use for added/context lines)"),
+        side: z
+          .enum(["new", "old"])
+          .optional()
+          .describe("'new' anchors `line` to the new file (sent as new_position); 'old' anchors it to the removed lines of the old file (sent as old_position). Default: new"),
+        body: z.string().describe("Comment text (Markdown)"),
+      }),
+    )
+    .optional()
+    .describe(
+      "Line comments pinned inside the diff. Each needs a `path` from list_pull_files and a line number that exists IN THE DIFF (a line the PR adds or removes) — anchoring to a line outside the diff fails on the server",
+    ),
+});
+
+export const UpdatePullReviewSchema = z.object({
+  owner: z.string().optional().describe("Repository owner (defaults to GITEA_DEFAULT_OWNER)"),
+  repo: z.string().optional().describe("Repository name (defaults to GITEA_DEFAULT_REPO)"),
+  index: z.number().int().min(1).describe("Pull request number"),
+  id: z.number().int().min(1).describe("Review ID (from list_pull_reviews)"),
+  body: z.string().describe("New review summary text (Markdown) — replaces the review's existing summary"),
+});
+
+export const ResolveReviewCommentSchema = z.object({
+  owner: z.string().optional().describe("Repository owner (defaults to GITEA_DEFAULT_OWNER)"),
+  repo: z.string().optional().describe("Repository name (defaults to GITEA_DEFAULT_REPO)"),
+  index: z
+    .number()
+    .int()
+    .min(1)
+    .describe("Pull request number the comment belongs to (GitLab needs it to locate the thread)"),
+  id: z.number().int().min(1).describe("Review comment ID (a review's line-comment id)"),
+  resolved: z.boolean().describe("true resolves the comment thread, false un-resolves it"),
+});
+
+export const ReplyReviewCommentSchema = z.object({
+  owner: z.string().optional().describe("Repository owner (defaults to GITEA_DEFAULT_OWNER)"),
+  repo: z.string().optional().describe("Repository name (defaults to GITEA_DEFAULT_REPO)"),
+  index: z.number().int().min(1).describe("Pull request number"),
+  id: z.number().int().min(1).describe("Review comment ID to reply to"),
+  body: z.string().describe("Reply text (Markdown)"),
+});
+
+export const ListPullReviewCommentsSchema = z.object({
+  owner: z.string().optional().describe("Repository owner (defaults to GITEA_DEFAULT_OWNER)"),
+  repo: z.string().optional().describe("Repository name (defaults to GITEA_DEFAULT_REPO)"),
+  index: z.number().int().min(1).describe("Pull request number"),
+  page: z.number().int().min(1).optional().describe("Page number"),
+  limit: z.number().int().min(1).max(100).optional().describe("Comments per page"),
+});
+
 // ── Releases ──
 
 export const ListReleasesSchema = z.object({
@@ -517,7 +758,7 @@ export const GetReleaseSchema = z.object({
 export const GetReleaseByTagSchema = z.object({
   owner: z.string().optional().describe("Repository owner (defaults to GITEA_DEFAULT_OWNER)"),
   repo: z.string().optional().describe("Repository name (defaults to GITEA_DEFAULT_REPO)"),
-  tag: z.string().describe("Git tag name the release was published from (e.g. 'v1.2.0')"),
+  tag: z.string().describe("Git tag name the release was published from (e.g. 'v1.2.0'). Lookup is CASE-SENSITIVE on Gitea 29.0+ (earlier versions matched case-insensitively) — use the tag's exact spelling"),
 });
 
 export const CreateReleaseSchema = z.object({
@@ -576,6 +817,13 @@ export const UpdateRepoSchema = z.object({
     .describe("New default branch name (the branch must already exist in the repo)"),
 });
 
+export const ForkRepositorySchema = z.object({
+  owner: z.string().optional().describe("Repository owner (defaults to GITEA_DEFAULT_OWNER)"),
+  repo: z.string().optional().describe("Repository name (defaults to GITEA_DEFAULT_REPO)"),
+  name: z.string().optional().describe("Name for the forked repository (defaults to the source repo name)"),
+  organization: z.string().optional().describe("Organization to fork into (defaults to the authenticated user's namespace)"),
+});
+
 // ── Actions ──
 
 export const ListActionRunsSchema = z.object({
@@ -617,6 +865,30 @@ export const RerunActionRunSchema = z.object({
 });
 
 export const RerunActionRunFailedJobsSchema = z.object({
+  owner: z.string().optional().describe("Repository owner (defaults to GITEA_DEFAULT_OWNER)"),
+  repo: z.string().optional().describe("Repository name (defaults to GITEA_DEFAULT_REPO)"),
+  runId: z.number().int().min(1).describe("Action workflow run ID"),
+});
+
+export const ListWorkflowJobsSchema = z.object({
+  owner: z.string().optional().describe("Repository owner (defaults to GITEA_DEFAULT_OWNER)"),
+  repo: z.string().optional().describe("Repository name (defaults to GITEA_DEFAULT_REPO)"),
+  runId: z.number().int().min(1).describe("Action workflow run ID (from list_action_runs)"),
+  status: z
+    .string()
+    .optional()
+    .describe("Filter by job status (e.g. queued, pending, in_progress, success, failure, skipped, cancelled)"),
+  page: z.number().int().min(1).optional().describe("Page number"),
+  limit: z.number().int().min(1).max(100).optional().describe("Jobs per page"),
+});
+
+export const GetWorkflowJobLogsSchema = z.object({
+  owner: z.string().optional().describe("Repository owner (defaults to GITEA_DEFAULT_OWNER)"),
+  repo: z.string().optional().describe("Repository name (defaults to GITEA_DEFAULT_REPO)"),
+  jobId: z.number().int().min(1).describe("Action workflow job ID (from list_workflow_jobs)"),
+});
+
+export const DeleteWorkflowRunSchema = z.object({
   owner: z.string().optional().describe("Repository owner (defaults to GITEA_DEFAULT_OWNER)"),
   repo: z.string().optional().describe("Repository name (defaults to GITEA_DEFAULT_REPO)"),
   runId: z.number().int().min(1).describe("Action workflow run ID"),

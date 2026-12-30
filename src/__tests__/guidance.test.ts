@@ -67,6 +67,15 @@ describe("server instructions (handshake guidance)", () => {
     expect(typeof instructions).toBe("string");
     expect(instructions).toContain("Resolve owner/repo FIRST");
     expect(instructions).toContain("IDs vs names");
+    // Host-binding wording (M19 reviewer follow-up): the bundled guidance
+    // must describe the post-M19 behavior — env token / bare config token
+    // are bound to the startup host, and an unconfigured start binds nothing.
+    expect(instructions).toContain("host-bound");
+    expect(instructions).toContain("no host is bound");
+    // Upload-confinement wording (audit F6): structured configs and
+    // credential-named files are rejected.
+    expect(instructions).toContain("structured configs");
+    expect(instructions).toContain("credential-named");
   });
 });
 

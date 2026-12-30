@@ -70,6 +70,17 @@ describe("tool registry", () => {
     expect(() => resolveTool("nope")).toThrow("claude");
   });
 
+  it("resolveTool rejects prototype-chain names instead of surfacing Object members", async () => {
+    // A plain `TOOL_REGISTRY[name]` lookup walks the prototype chain: without
+    // an own-property check, `--tool constructor` / `--tool toString`
+    // "resolved" to inherited Object members and crashed later with an
+    // unrelated TypeError instead of the unsupported-tool error.
+    const { resolveTool } = await import("../skills.js");
+    for (const name of ["constructor", "toString", "__proto__", "hasOwnProperty"]) {
+      expect(() => resolveTool(name)).toThrow(`Unsupported tool: ${name}`);
+    }
+  });
+
   it("every tool resolves to a global and project dir ending in skills", async () => {
     const { TOOL_REGISTRY, resolveInstallDir } = await import("../skills.js");
     for (const name of Object.keys(TOOL_REGISTRY)) {
@@ -173,6 +184,34 @@ describe("runInitCommand", () => {
     const out = writeSpy.mock.calls.flat().join(" ");
     expect(out).toContain(`${expected.length} gitea-mcp skill`);
     expect(out).toContain("Claude Code");
+    // fresh destination — no overwrite warnings
+    expect(out).not.toContain("Warning");
+    writeSpy.mockRestore();
+    await rm(dest, { recursive: true, force: true });
+  });
+
+  it("warns when a bundled skill already exists at the destination (hermetic)", async () => {
+    const { runInitCommand, bundledSkillsDir } = await import("../skills.js");
+    const dest = await mkdtemp(join(tmpdir(), "gitea-skill-"));
+    const bundledDir = bundledSkillsDir();
+    const expected = await expectedSkillNames(bundledDir);
+    const stale = expected[0];
+    // pre-existing (stale) install of only the first bundled skill
+    await mkdir(join(dest, stale), { recursive: true });
+    await writeFile(join(dest, stale, "SKILL.md"), "stale content");
+    const writeSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+
+    await runInitCommand(["--tool", "claude", "--dir", dest]);
+
+    const out = writeSpy.mock.calls.map((c: unknown[]) => String(c[0])).join("");
+    expect(out).toContain(`Warning: overwriting existing skill directory: ${stale}`);
+    // exactly one warning — the other skills were fresh installs
+    expect(out.split("Warning:").length - 1).toBe(1);
+    expect(out).toContain(`${expected.length} gitea-mcp skill`);
+    // the stale copy was replaced with the bundled content
+    const bundled = await readFile(join(bundledDir, stale, "SKILL.md"), "utf-8");
+    await expect(readFile(join(dest, stale, "SKILL.md"), "utf-8")).resolves.toBe(bundled);
+
     writeSpy.mockRestore();
     await rm(dest, { recursive: true, force: true });
   });
@@ -209,8 +248,9 @@ describe("installSkills (defensive branches)", () => {
     await writeFile(join(src, "skill-a", "SKILL.md"), "---\nname: skill-a\n---\n");
     await writeFile(join(src, "skill-a", "sub", "nested.md"), "deep");
 
-    const installed = await installSkills(src, dest);
-    expect(installed).toEqual(["skill-a"]);
+    const result = await installSkills(src, dest);
+    expect(result.installed).toEqual(["skill-a"]);
+    expect(result.overwritten).toEqual([]);
     await expect(readFile(join(dest, "skill-a", "sub", "nested.md"), "utf-8")).resolves.toBe("deep");
     await rm(src, { recursive: true, force: true });
     await rm(dest, { recursive: true, force: true });
@@ -234,8 +274,9 @@ describe("installSkills (defensive branches)", () => {
     await writeFile(join(src, "not-a-skill", "other.md"), "ignore me");
     await writeFile(join(src, "loose-file.md"), "top-level non-directory entry");
 
-    const installed = await installSkills(src, dest);
-    expect(installed).toEqual(["real-skill"]);
+    const result = await installSkills(src, dest);
+    expect(result.installed).toEqual(["real-skill"]);
+    expect(result.overwritten).toEqual([]);
     await expect(access(join(dest, "not-a-skill"))).rejects.toThrow();
     await expect(access(join(dest, "loose-file.md"))).rejects.toThrow();
     await rm(src, { recursive: true, force: true });
@@ -250,6 +291,63 @@ describe("installSkills (defensive branches)", () => {
     await writeFile(join(src, "empty-dir", "no-skill-here.md"), "nothing");
 
     await expect(installSkills(src, dest)).rejects.toThrow("No skills found to install");
+    await rm(src, { recursive: true, force: true });
+    await rm(dest, { recursive: true, force: true });
+  });
+
+  it("overwrites an existing skill directory and reports it", async () => {
+    const { installSkills } = await import("../skills.js");
+    const src = await mkdtemp(join(tmpdir(), "gitea-src-"));
+    const dest = await mkdtemp(join(tmpdir(), "gitea-dest-"));
+    await mkdir(join(src, "skill-a", "sub"), { recursive: true });
+    await writeFile(join(src, "skill-a", "SKILL.md"), "---\nname: skill-a\n---\nnew body\n");
+    await writeFile(join(src, "skill-a", "sub", "nested.md"), "new nested");
+
+    // pre-existing (stale) install at the destination, including a file the
+    // new source does not carry
+    await mkdir(join(dest, "skill-a", "sub"), { recursive: true });
+    await writeFile(join(dest, "skill-a", "SKILL.md"), "---\nname: skill-a\n---\nstale body\n");
+    await writeFile(join(dest, "skill-a", "sub", "nested.md"), "stale nested");
+    await writeFile(join(dest, "skill-a", "stale-only.md"), "file the new source lacks");
+
+    const result = await installSkills(src, dest);
+    expect(result.installed).toEqual(["skill-a"]);
+    expect(result.overwritten).toEqual(["skill-a"]);
+    // the stale files were replaced with the bundled copies
+    await expect(readFile(join(dest, "skill-a", "SKILL.md"), "utf-8")).resolves.toBe(
+      "---\nname: skill-a\n---\nnew body\n",
+    );
+    await expect(readFile(join(dest, "skill-a", "sub", "nested.md"), "utf-8")).resolves.toBe(
+      "new nested",
+    );
+    // the copy merges rather than deletes: files absent from the source survive
+    await expect(readFile(join(dest, "skill-a", "stale-only.md"), "utf-8")).resolves.toBe(
+      "file the new source lacks",
+    );
+
+    await rm(src, { recursive: true, force: true });
+    await rm(dest, { recursive: true, force: true });
+  });
+
+  it("flags only the skills whose destination already exists", async () => {
+    const { installSkills } = await import("../skills.js");
+    const src = await mkdtemp(join(tmpdir(), "gitea-src-"));
+    const dest = await mkdtemp(join(tmpdir(), "gitea-dest-"));
+    await mkdir(join(src, "skill-fresh"));
+    await writeFile(join(src, "skill-fresh", "SKILL.md"), "---\nname: skill-fresh\n---\n");
+    await mkdir(join(src, "skill-existing"));
+    await writeFile(join(src, "skill-existing", "SKILL.md"), "---\nname: skill-existing\n---\n");
+    await mkdir(join(dest, "skill-existing"));
+    await writeFile(join(dest, "skill-existing", "SKILL.md"), "stale content");
+
+    const result = await installSkills(src, dest);
+    // readdir order is platform-dependent — compare as sets
+    expect([...result.installed].sort()).toEqual(["skill-existing", "skill-fresh"]);
+    expect(result.overwritten).toEqual(["skill-existing"]);
+    await expect(readFile(join(dest, "skill-existing", "SKILL.md"), "utf-8")).resolves.toBe(
+      "---\nname: skill-existing\n---\n",
+    );
+
     await rm(src, { recursive: true, force: true });
     await rm(dest, { recursive: true, force: true });
   });

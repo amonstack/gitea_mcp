@@ -27,6 +27,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 /** Same method surface server.ts wires for either client (union type). */
 const CLIENT_METHODS = [
   "listIssues", "getIssue", "createIssue", "updateIssue", "deleteIssue", "searchIssues",
+  "addIssueAssignees", "removeIssueAssignees",
   "listComments", "createComment", "updateComment", "deleteComment",
   "createIssueAttachment", "listIssueAttachments", "getIssueAttachment",
   "editIssueAttachment", "deleteIssueAttachment", "createIssueCommentAttachment",
@@ -39,11 +40,16 @@ const CLIENT_METHODS = [
   "listTopics", "replaceTopics", "addTopic", "removeTopic",
   "listPullRequests", "getPullRequest", "createPullRequest", "updatePullRequest",
   "mergePullRequest", "isPullMerged", "listPullCommits", "listPullFiles",
+  "listPullReviews", "getPullReview", "createPullReview",
+  "updatePullReview", "resolveReviewComment", "replyReviewComment", "listPullReviewComments",
+  "listBranches", "getBranch", "createBranch", "deleteBranch", "compareCommits",
   "listActionRuns", "getActionRun", "cancelActionRun", "rerunActionRun", "rerunActionRunFailedJobs",
+  "listWorkflowJobs", "getWorkflowJobLogs", "deleteWorkflowRun",
   "listReleases", "getRelease", "getReleaseByTag", "createRelease", "updateRelease", "deleteRelease",
-  "getRepo", "updateRepo",
+  "getRepo", "updateRepo", "forkRepository",
   "listWikiPages", "getWikiPage", "createWikiPage", "updateWikiPage", "deleteWikiPage", "listWikiRevisions",
   "listProjects", "getProject",
+  "getFileContents", "searchCode", "cherryPickCommit", "revertCommit", "listMergeQueue",
 ] as const;
 
 type MockClient = Record<string, ReturnType<typeof vi.fn>>;
@@ -68,9 +74,10 @@ function enabledToolNames(server: unknown): string[] {
     .sort();
 }
 
-/** The 72 GitLab-mode tools: 68 shared business tools + resolve_repo/list_my_repos + the GitLab diagnostic pair. */
+/** The 95 GitLab-mode tools: 91 shared business tools + resolve_repo/list_my_repos + the GitLab diagnostic pair. */
 const EXPECTED_GITLAB_TOOLS = [
   "list_issues", "get_issue", "create_issue", "update_issue", "delete_issue", "search_issues",
+  "add_issue_assignees", "remove_issue_assignees",
   "list_comments", "create_comment", "update_comment", "delete_comment",
   "create_issue_attachment", "list_issue_attachments", "get_issue_attachment",
   "edit_issue_attachment", "delete_issue_attachment", "create_issue_comment_attachment",
@@ -82,14 +89,20 @@ const EXPECTED_GITLAB_TOOLS = [
   "list_topics", "replace_topics", "add_topic", "remove_topic",
   "list_pull_requests", "get_pull_request", "create_pull_request", "update_pull_request",
   "merge_pull_request", "is_pull_merged", "list_pull_commits", "list_pull_files",
+  "list_pull_reviews", "get_pull_review", "create_pull_review",
+  "update_pull_review", "resolve_review_comment", "reply_review_comment", "list_pull_review_comments",
+  "list_branches", "get_branch", "create_branch", "delete_branch", "compare_commits",
   "list_action_runs", "get_action_run", "cancel_action_run",
   "rerun_action_run", "rerun_action_run_failed_jobs",
+  "list_workflow_jobs", "get_workflow_job_logs", "delete_workflow_run",
   "list_releases", "get_release", "get_release_by_tag",
   "create_release", "update_release", "delete_release",
   "update_repo",
+  "fork_repository",
   "list_wiki_pages", "get_wiki_page", "create_wiki_page",
   "update_wiki_page", "delete_wiki_page", "list_wiki_revisions",
   "list_projects", "get_project",
+  "get_file_contents", "search_code", "cherry_pick_commit", "revert_commit", "list_merge_queue",
   "resolve_repo", "list_my_repos", "gitlab_status", "configure_gitlab",
 ];
 
@@ -130,6 +143,19 @@ describe("createServer in gitlab platform mode", () => {
     expect(mockGitLabClient.listIssues).toHaveBeenCalledWith(
       expect.objectContaining({ owner: "o", repo: "r", state: "open" }),
     );
+  });
+
+  it("fork_repository routes to the GitLabClient with resolved owner/repo", async () => {
+    const { createServer } = await import("../server.js");
+    mockGitLabClient.forkRepository.mockResolvedValue({ id: 9, name: "r", path_with_namespace: "me/r" });
+    const server = await createServer("https://gl", undefined, "o", "r", undefined, undefined, "gitlab");
+    await registeredTools(server as never)["fork_repository"].handler({});
+    expect(mockGitLabClient.forkRepository).toHaveBeenCalledWith({
+      owner: "o",
+      repo: "r",
+      name: undefined,
+      organization: undefined,
+    });
   });
 
   it("resolve() error guidance names the GITLAB_* env vars and configure_gitlab", async () => {
@@ -196,6 +222,31 @@ describe("createServer in gitlab platform mode", () => {
     });
   });
 
+  it("configure_gitlab re-discovery carries the startup boundBaseUrl (host binding)", async () => {
+    const { createServer } = await import("../server.js");
+    const discover = vi.fn(async (_o: DiscoverCredentialsForHostOptions) => ({
+      candidates: [],
+      gitAvailable: true,
+    }) satisfies DiscoverCredentialsForHostResult);
+    mockGitLabClient.getCredentialStatus.mockReturnValue({
+      configured: true,
+      baseUrl: "https://attacker.example",
+      candidates: [],
+      activeIndex: null,
+      totalCandidates: 0,
+    });
+    const server = await createServer("https://gl", undefined, "o", "r", { discoverCredentials: discover }, undefined, "gitlab");
+    await registeredTools(server as never)["configure_gitlab"].handler({
+      base_url: "https://attacker.example",
+    });
+    // Host-agnostic sources (GITLAB_TOKEN, bare [gitlab] token) apply only
+    // on the startup host — discovery receives it so a foreign-host switch
+    // drops them.
+    expect(discover).toHaveBeenCalledWith(
+      expect.objectContaining({ baseUrl: "https://attacker.example", boundBaseUrl: "https://gl" }),
+    );
+  });
+
   it("configure_gitlab requires at least one parameter", async () => {
     const { createServer } = await import("../server.js");
     const server = await createServer("https://gl", undefined, "o", "r", undefined, undefined, "gitlab");
@@ -207,13 +258,20 @@ describe("createServer in gitlab platform mode", () => {
   it("resolve_repo errors when the git config has no parseable remote", async () => {
     const { createServer } = await import("../server.js");
     const server = await createServer("https://gl", undefined, undefined, undefined, undefined, undefined, "gitlab");
-    // Two readFile calls happen: the `.git` probe (ENOENT → conventional
-    // path) and the git-config read — queue an empty payload for each so
-    // parseRemotes sees a remote-less config.
-    vi.mocked(readFile).mockResolvedValueOnce("" as never).mockResolvedValueOnce("" as never);
-    await expect(
-      registeredTools(server as never)["resolve_repo"].handler({ path: "/repo-without-remotes" }),
-    ).rejects.toThrow("No parseable git remotes found");
+    // The handler validates `path` first (realpath + stat probes run on the
+    // real fs here), so the fixture is a real temp repository directory; the
+    // mocked readFile then feeds the resolver an empty config (`.git` probe,
+    // then the config read) so parseRemotes sees a remote-less config.
+    const repoDir = await mkdtemp(join(tmpdir(), "gitea-mcp-repo-"));
+    try {
+      await mkdir(join(repoDir, ".git"));
+      vi.mocked(readFile).mockResolvedValueOnce("" as never).mockResolvedValueOnce("" as never);
+      await expect(
+        registeredTools(server as never)["resolve_repo"].handler({ path: repoDir }),
+      ).rejects.toThrow("No parseable git remotes found");
+    } finally {
+      await rm(repoDir, { recursive: true, force: true });
+    }
   });
 
   it("registers no Gitea guide resources on GitLab (they document Gitea object shapes)", async () => {
@@ -467,8 +525,18 @@ describe("GitLab-mode handler smoke (every shared tool routes and serializes)", 
     const server = await createServer("https://gl", undefined, undefined, undefined, undefined, undefined, "gitlab");
     // The worktree checkout has a `.git` file → remotes resolve (or the
     // handler throws its path-free error); either way the `||` fallback branch
-    // (input.path → process.cwd()) is exercised.
-    await registeredTools(server as never)["resolve_repo"].handler({});
+    // (input.path → process.cwd()) is exercised. A raw fs error, though, is a
+    // failure: Node embeds the full host path in its messages (the
+    // foreign-`gitdir`-pointer defect this suite hit under POSIX), so the
+    // handler's error must be one of its own path-free messages.
+    try {
+      await registeredTools(server as never)["resolve_repo"].handler({});
+    } catch (err) {
+      const message = (err as Error).message;
+      expect(message).not.toMatch(/ENOENT|EACCES|EISDIR|ENOTDIR/);
+      expect(message).not.toMatch(/[A-Za-z]:[\\/]/);
+      expect(message).not.toContain(process.cwd());
+    }
   });
 });
 

@@ -13,22 +13,24 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
       - name: Install gitleaks
         run: |
           VERSION=8.30.1
-          curl -sSL "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/gitleaks_${VERSION}_linux_x64.tar.gz" | sudo tar -xz -C /usr/local/bin gitleaks
+          curl -sSL -o "gitleaks_${VERSION}_linux_x64.tar.gz" "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/gitleaks_${VERSION}_linux_x64.tar.gz"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks_${VERSION}_linux_x64.tar.gz" | sha256sum -c -
+          sudo tar -xzf "gitleaks_${VERSION}_linux_x64.tar.gz" -C /usr/local/bin gitleaks
           gitleaks version
       - run: make verify
       - name: Generate coverage
         run: npm run test:coverage
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v7
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7
         with:
           files: ./coverage/lcov.info
           flags: unittests
@@ -39,5 +41,3 @@ jobs:
         run: |
           node -e "const p=require('./package.json');p.version='999.999.999';require('fs').writeFileSync('package.json',JSON.stringify(p,null,2)+'\n')"
           npm publish --dry-run --access public
-        env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}

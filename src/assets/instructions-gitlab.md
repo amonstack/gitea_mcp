@@ -17,10 +17,17 @@ env vars (OPTIONAL overrides that win over git discovery); `GITLAB_TOKEN` is
 one auth candidate, tried after the repo-URL userinfo and a
 `.git/config [gitlab]` token and before git's credential machinery
 (`git credential fill`). The remote is chosen `upstream` first, then `origin`.
+`GITLAB_TOKEN` and a bare `.git/config [gitlab]` token are **host-bound**: they
+apply only to the host the server was bound to at startup (`GITLAB_BASE_URL` /
+`GITLAB_REPO_URL` / the first git remote) — a runtime `base_url` switch to a
+different host keeps only the host-scoped credentials (a URL-scoped
+`[gitlab "<url>"]` section, `GITLAB_REPO_URL`, `git credential fill`).
 If the cwd has no git remote and neither `GITLAB_BASE_URL` nor `GITLAB_REPO_URL`
 is set, the server starts
 in an **unconfigured** state — tools/list is available but business tools
-return a `GitLabNotConfiguredError`. Use the **configure_gitlab** tool to set
+return a `GitLabNotConfiguredError`, and no host is bound, so a later
+**configure_gitlab** call will not pick up `GITLAB_TOKEN` or a bare `[gitlab]`
+token. Use the **configure_gitlab** tool to set
 the connection at runtime. Credentials are sent only as
 `Authorization: Bearer <token>` — never as a URL query parameter.
 
@@ -65,6 +72,12 @@ track the relationship in the issue description instead.
   follow the pipelines API (`ref`, `status`, `sha`, `username`).
 - `merge_pull_request` with `Do: "rebase"` / `"rebase-merge"`: use `"merge"`
   or `"squash"`.
+- Pull-request reviews have no native GitLab review object and are approximated:
+  `list_pull_reviews` combines the approvals API with the MR's notes (APPROVED
+  entries are keyed by the approver's user ID), `get_pull_review` addresses a
+  merge-request note by its id, and `create_pull_review` maps `APPROVE` to the
+  approve API, `REQUEST_CHANGES` to a note plus unapprove, `COMMENT` to a plain
+  note, and line comments to discussions pinned via the MR's diff refs.
 - Release `draft`/`prerelease` flags, `update_repo`'s `website`/`private`,
   wiki `message` fields, and `search_issues` with a `labels` filter have no
   GitLab counterpart and return `GitLabUnsupportedError`.
@@ -101,6 +114,7 @@ These are irreversible on most GitLab instances:
 - `delete_issue`, `delete_label`, `delete_milestone`
 - `clear_issue_labels`, `replace_issue_labels` (replaces the ENTIRE label set)
 - `replace_topics` (replaces the ENTIRE topic set; pass `[]` to clear all)
+- `delete_branch` (IRREVERSIBLE unless the branch is merged; confirm the branch name — the default and protected branches are rejected)
 - `merge_pull_request` (IRREVERSIBLE — confirm the iid and strategy)
 - `delete_wiki_page` (recoverable only from the wiki git clone)
 

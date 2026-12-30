@@ -44,8 +44,12 @@ repo / with env vars set.
    [gitea "https://gitea.example.com"]
        token = <your-token>
    ```
-   A bare `[gitea]` section with `token = ...` is a host-wide fallback.
-3. `GITEA_TOKEN` env var.
+   A bare `[gitea]` section with `token = ...` is a fallback **bound to the
+   startup host**: it applies only to the host resolved when the server
+   started (`GITEA_BASE_URL` / `GITEA_REPO_URL` / the first git remote) — a
+   runtime `configure_gitea` `base_url` switch to another host drops it.
+3. `GITEA_TOKEN` env var — host-bound exactly like the bare `[gitea]`
+   section: startup host only, never carried to a runtime base_url switch.
 4. The credential git itself would use for the instance host, retrieved via
    `git credential fill` — this honors every configured credential helper,
    including OS keychains (`wincred` / `osxkeychain` / `libsecret`) and the
@@ -80,8 +84,13 @@ repo / with env vars set.
 4. After the user stores the credential, call `configure_gitea` with the same `base_url`
    to trigger credential re-discovery — no restart needed. If the server started
    unconfigured, provide `base_url` (and optionally `username` for identity selection)
-   in the same call. Re-calling with the same `base_url` is the "I just added a
-   git credential, refresh now" idiom.
+   in the same call — but note that an unconfigured start binds NO host, so that
+   re-discovery picks up only the host-scoped sources: the token MUST live in a
+   URL-scoped `[gitea "<baseUrl>"]` config section or git's credential store.
+   `GITEA_TOKEN` and a bare `[gitea]` section are NOT picked up by a runtime
+   `base_url` — for those, the user restarts the server with `GITEA_BASE_URL`
+   (plus `GITEA_TOKEN`) set. Re-calling with the same `base_url` is the "I just
+   added a git credential, refresh now" idiom.
 
 ## Never log the token
 

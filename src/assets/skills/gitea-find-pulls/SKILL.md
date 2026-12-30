@@ -1,6 +1,6 @@
 ---
 name: gitea-find-pulls
-description: "Invoke to DISCOVER or READ Gitea pull requests — listing one repo's PRs, cross-repo PR search, reading a single PR, its commits, or its changed files. When to use: list, search, find, or read pull requests, their commits, or changed files; 中文触发：列出/搜索/查看 PR、合并请求及其提交与改动文件. Do NOT invoke to create/edit/close/merge (gitea-create-pull / gitea-update-pull / gitea-merge-pull), or to read the comment discussion (gitea-summarize-pull)."
+description: "Invoke to DISCOVER or READ Gitea pull requests — listing one repo's PRs, cross-repo PR search, reading a single PR, its commits, its changed files, or its submitted reviews. When to use: list, search, find, or read pull requests, their commits, changed files, or reviews; 中文触发：列出/搜索/查看 PR、合并请求及其提交、改动文件与审查记录. Do NOT invoke to create/edit/close/merge (gitea-create-pull / gitea-update-pull / gitea-merge-pull), read the comment discussion (gitea-summarize-pull), or submit a review verdict / inline code comments (gitea-review-pull)."
 ---
 
 # gitea-find-pulls
@@ -9,7 +9,7 @@ description: "Invoke to DISCOVER or READ Gitea pull requests — listing one rep
 
 Trigger when the user asks to **list / search / read pull requests** — 中文请求如「看看开放的 PR」「这个 PR 改了哪些文件」「搜一下相关的合并请求」也 MUST 走本 skill。
 
-Read-only pull request discovery. Tools: `list_pull_requests`, `search_issues`, `get_pull_request`, `list_pull_commits`, `list_pull_files`.
+Read-only pull request discovery. Tools: `list_pull_requests`, `search_issues`, `get_pull_request`, `list_pull_commits`, `list_pull_files`, `list_pull_reviews`, `get_pull_review`.
 
 ## Prerequisites
 - Resolve `owner`+`repo` for `list_pull_requests`/`get_pull_request`/`list_pull_commits`/`list_pull_files`: pass explicitly, else `GITEA_DEFAULT_OWNER`/`GITEA_DEFAULT_REPO`, else `resolve_repo` (gitea-resolve-repo). Never guess — wrong values 404 or silently target the wrong repo.
@@ -21,9 +21,10 @@ Read-only pull request discovery. Tools: `list_pull_requests`, `search_issues`, 
 - ONE PR's full detail (branches, mergeable, merged) → `get_pull_request`.
 - Commits in one PR → `list_pull_commits`.
 - Files changed in one PR → `list_pull_files`.
+- Reviews on one PR (who approved / requested changes) → `list_pull_reviews`; one review's detail → `get_pull_review`.
 
 ## list_pull_requests
-- RULES: `labels` = comma-separated NAMES, AND-matched; a mistyped or non-existent name returns EMPTY with no error. `sort` options: `oldest`, `recentupdate`, `leastupdate`, `mostcomment`, `leastcomment`, `priority`. `state` default is `open`.
+- RULES: `labels` = comma-separated NAMES, AND-matched; a mistyped or non-existent name returns EMPTY with no error. `sort` options: `oldest`, `recentupdate`, `leastupdate`, `mostcomment`, `leastcomment`, `priority`. `state` is ALWAYS sent explicitly and defaults to `open` — Gitea 29.0 changed the server-side default from all to open (go-gitea/gitea#40078), so `state: "all"` (or `"closed"`) is the only way to see closed/merged PRs, and the explicit default keeps results identical on every version.
 - CHECK FIRST: confirm label names via `list_labels` (gitea-manage-labels) before filtering by labels.
 - CHECK AFTER: if `length === limit`, fetch the next page before treating the list as complete.
 
@@ -41,3 +42,8 @@ Read-only pull request discovery. Tools: `list_pull_requests`, `search_issues`, 
 - Commits: each has `sha`, `html_url`, `commit.message`, optional `author`.
 - Files: each has `filename`, `status` (added/modified/deleted/renamed), `additions`, `deletions`, `changes`, `html_url`.
 - CHECK AFTER: if `length === limit`, fetch the next page.
+
+## list_pull_reviews / get_pull_review
+- RULES: pass the PR `index`; `get_pull_review` also needs the review `id` from `list_pull_reviews`. Each review has `id`, `user`, `state`, `body` (the summary text), and `official`. Approving reviews read `state: "APPROVED"` — Gitea's wire spelling of the `APPROVE` event.
+- CHECK AFTER: if `length === limit`, fetch the next page.
+- Reading only — submitting a verdict or inline code comments is gitea-review-pull's job.

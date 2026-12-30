@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
 import { join, isAbsolute, resolve } from "node:path";
 import { execFile } from "node:child_process";
 import {
@@ -38,6 +38,17 @@ export interface DiscoverOptions {
  */
 export interface DiscoverCredentialsForHostOptions {
   baseUrl: string;
+  /**
+   * The host this process was bound to at startup — the baseUrl the CLI
+   * resolved at startup (`<PLATFORM>_BASE_URL` / `<PLATFORM>_REPO_URL` /
+   * first discovered git remote). The host-agnostic sources (the
+   * `<PLATFORM>_TOKEN` env var and the bare `[<section>] token` git-config
+   * fallback) are collected ONLY when the discovery host matches this host,
+   * so a runtime base_url switch to a foreign instance can never carry them
+   * along. Undefined (or unparseable) means no startup host is known — the
+   * host-agnostic sources then never apply: fail closed.
+   */
+  boundBaseUrl?: string;
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   /**
@@ -55,8 +66,9 @@ export interface DiscoverCredentialsForHostOptions {
 /**
  * Result of host-scoped discovery. `gitAvailable` is false when the git
  * binary could not be used at all (missing, failed to spawn, or timed out) —
- * in that case only the `GITEA_TOKEN` env source can yield candidates, and
- * diagnostics should guide the user to install git or set `GITEA_TOKEN`.
+ * in that case only a host-agnostic env source whose bound host matches
+ * (`GITEA_TOKEN`) can yield candidates, and diagnostics should guide the
+ * user to install git or set `GITEA_TOKEN`.
  */
 export interface DiscoverCredentialsForHostResult {
   candidates: CandidateCredential[];
@@ -221,6 +233,33 @@ async function gitConfigTokenForUrl(
   // treated the same way (no token from this source) rather than crashing
   // the server — the candidate list in `gitea_status` makes the absence
   // visible and actionable.
+  if (!result.ok) return { unavailable: false };
+  const token = result.stdout.trim();
+  if (!token) return { unavailable: false };
+  return { unavailable: false, token };
+}
+
+/**
+ * Read the bare `[<section>] token` value (no URL subsection) through git:
+ * `git config get <section>.token`. Unlike the `--url` lookup this query
+ * never consults URL-matched subsections, so it observes exactly the
+ * host-wide fallback value. Callers use it to classify the `--url` result:
+ * when the two agree (or the `--url` lookup finds nothing while the bare
+ * value exists), the token came from the bare section — host-agnostic and
+ * bound to the startup host like the env token; when only the `--url`
+ * lookup yields a value, it came from a `[<section> "<url>"]` subsection —
+ * host-scoped and valid wherever its URL pattern matches.
+ */
+async function gitConfigBareToken(
+  section: "gitea" | "gitlab",
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): Promise<{ unavailable: boolean; token?: string }> {
+  const result = await execGit(["config", "get", `${section}.token`], { cwd, env });
+  if (result.unavailable) return { unavailable: true };
+  // Same negative-result policy as `gitConfigTokenForUrl`: exit 1 is the
+  // documented "key not present"; any other non-zero exit maps to "no
+  // value" instead of crashing the server.
   if (!result.ok) return { unavailable: false };
   const token = result.stdout.trim();
   if (!token) return { unavailable: false };
@@ -565,6 +604,14 @@ export function selectRemote(remotes: ParsedRemote[]): ParsedRemote | null {
   );
 }
 
+/**
+ * Matches Windows drive-letter paths (`D:/repo`, `D:\repo`). A pointer file
+ * created by `git worktree` on Windows embeds such a path; on a POSIX host
+ * `isAbsolute` rejects it, so it must be recognized before `resolve` is
+ * allowed to prepend cwd to it.
+ */
+const FOREIGN_DRIVE_PATH = /^[A-Za-z]:[\\/]/;
+
 async function readOptionalFile(path: string): Promise<string> {
   try {
     return await readFile(path, "utf-8");
@@ -572,6 +619,72 @@ async function readOptionalFile(path: string): Promise<string> {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     return "";
   }
+}
+
+/**
+ * Validate and canonicalize an explicitly provided repository path (the
+ * `resolve_repo` tool's `path` argument): resolve it with `realpath`
+ * (symlink-transparent, absolute), require it to be an existing directory,
+ * and require a `.git` entry — a directory (normal checkout) or a pointer
+ * file (linked worktree / submodule). Returns the canonical directory, which
+ * callers hand to `resolveGitConfigPath`.
+ *
+ * The default (no `path`) flow deliberately skips this gate: `process.cwd()`
+ * is host-derived and its missing-config case is already handled by the
+ * resolver returning the conventional path for an empty read.
+ *
+ * The errors are fault-tolerance hints for the MCP client, so they echo the
+ * CALLER-SUPPLIED path only — never the canonical or cwd path, whose host
+ * layout the caller may not know (the worktree-pointer leak class) — and
+ * state what a usable path looks like. Unlike `resolveGitConfigPath`,
+ * nothing here degrades silently: a path that cannot serve as a repository
+ * root is an error, not an empty read.
+ */
+export async function resolveGitRepositoryDir(requested: string): Promise<string> {
+  type Stats = Awaited<ReturnType<typeof stat>>;
+  let dir: string;
+  try {
+    dir = await realpath(requested);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      throw new Error(
+        `Repository path '${requested}' does not exist on this host. Pass an existing directory that contains a .git entry (a normal checkout or a linked worktree).`,
+      );
+    }
+    throw new Error(
+      `Repository path '${requested}' cannot be read on this host; verify it exists and is accessible.`,
+    );
+  }
+
+  let dirStat: Stats;
+  try {
+    dirStat = await stat(dir);
+  } catch {
+    throw new Error(
+      `Repository path '${requested}' cannot be read on this host; verify it exists and is accessible.`,
+    );
+  }
+  if (!dirStat.isDirectory()) {
+    throw new Error(
+      `Repository path '${requested}' is a file, not a directory. Pass the repository's working directory — the folder that contains the .git entry.`,
+    );
+  }
+
+  try {
+    await stat(join(dir, ".git"));
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") {
+      throw new Error(
+        `Repository path '${requested}' is not a git repository — no .git entry was found. Run resolve_repo from inside a repository checkout, or pass the directory that contains .git.`,
+      );
+    }
+    throw new Error(
+      `The .git entry under '${requested}' cannot be inspected; verify the repository is accessible.`,
+    );
+  }
+  return dir;
 }
 
 /**
@@ -584,7 +697,11 @@ async function readOptionalFile(path: string): Promise<string> {
  * directory's `commondir` file (absolute, or relative to itself) points at the
  * shared common directory where `config` actually lives. A submodule uses the
  * same `gitdir:` pointer but has no `commondir`, so its config is read directly
- * from the pointed-to directory.
+ * from the pointed-to directory. A pointer (or commondir) holding another
+ * platform's absolute path — e.g. a worktree checked out on Windows, whose
+ * pointer embeds `D:/...`, read on a POSIX host — is unusable here and degrades
+ * to the conventional path, so callers see empty content instead of a garbage
+ * `<cwd>/D:/...` path.
  *
  * Used for the remote-listing reads (baseUrl/owner/repo discovery and the
  * `resolve_repo` tool) — secret retrieval goes through git itself instead
@@ -614,11 +731,23 @@ export async function resolveGitConfigPath(cwd: string): Promise<string> {
   const m = gitFile.match(/^gitdir:\s*(.+?)\s*$/m);
   if (!m) return conventionalConfig;
 
-  const gitdir = isAbsolute(m[1]) ? m[1] : resolve(cwd, m[1]);
+  // A drive-letter pointer (`D:/...`) is absolute only on win32. On a POSIX
+  // host it targets another platform's filesystem — resolve() would prepend
+  // cwd and produce `<cwd>/D:/...` garbage — so degrade to the conventional
+  // config path, exactly as if the pointer were unusable. On win32 the value
+  // is a native absolute path and is followed normally.
+  const pointer = m[1];
+  if (!isAbsolute(pointer) && FOREIGN_DRIVE_PATH.test(pointer)) return conventionalConfig;
+
+  const gitdir = isAbsolute(pointer) ? pointer : resolve(cwd, pointer);
 
   const commondirRaw = await readOptionalFile(join(gitdir, "commondir"));
   const commondirTrimmed = commondirRaw.trim();
   if (commondirTrimmed) {
+    // Same foreign-drive guard for the commondir file's contents.
+    if (!isAbsolute(commondirTrimmed) && FOREIGN_DRIVE_PATH.test(commondirTrimmed)) {
+      return conventionalConfig;
+    }
     const common = isAbsolute(commondirTrimmed)
       ? commondirTrimmed
       : resolve(gitdir, commondirTrimmed);
@@ -637,9 +766,15 @@ export async function resolveGitConfigPath(cwd: string): Promise<string> {
  *      repo URL (see `parseRepoUrl`); collected only when the URL's host
  *      matches `baseUrl`, so its secret is never attempted against another
  *      instance (e.g. after a configure-time base_url switch).
- *   2. `[gitea "<baseUrl>"] token` / bare `[gitea] token` via
- *      `git config get --url=<baseUrl> gitea.token`.
- *   3. `GITEA_TOKEN` env var.
+ *   2. `[gitea "<baseUrl>"] token` via `git config get --url=<baseUrl>
+ *      gitea.token`. When the matched value equals the bare `[gitea] token`
+ *      fallback (observed with a separate plain `git config get`), the token
+ *      is host-agnostic and follows the same bound-host rule as source 3;
+ *      a subsection-only value is host-scoped and applies wherever its URL
+ *      pattern matches.
+ *   3. `GITEA_TOKEN` env var — host-agnostic, collected only when the
+ *      discovery host matches `boundBaseUrl` (the startup host; undefined
+ *      means the host-agnostic sources never apply — fail closed).
  *   4. The credential git itself would use for the host, via
  *      `git credential fill` (config chain + credential helpers — the OS
  *      keychain unlock the store plaintext file never had).
@@ -651,11 +786,11 @@ export async function resolveGitConfigPath(cwd: string): Promise<string> {
  *
  * When the git binary cannot be used (missing, spawn failure, timeout),
  * sources 2 and 4 are skipped — the env sources (`GITEA_REPO_URL`,
- * `GITEA_TOKEN`; anonymous when absent) are the only remaining sources —
- * and `gitAvailable: false` is returned so `gitea_status` can surface the
- * guidance. In-process parsing of credential files is deliberately NOT kept
- * as a fallback: its mere presence would reintroduce the file-read source of
- * CodeQL alert #8.
+ * `GITEA_TOKEN` when the bound host matches; anonymous when absent) are the
+ * only remaining sources — and `gitAvailable: false` is returned so
+ * `gitea_status` can surface the guidance. In-process parsing of credential
+ * files is deliberately NOT kept as a fallback: its mere presence would
+ * reintroduce the file-read source of CodeQL alert #8.
  *
  * Returns candidates in an empty array when no source yields a candidate
  * (anonymous mode or an unparseable baseUrl).
@@ -693,6 +828,23 @@ async function discoverCredentialsForHostCore(
     parsed = undefined;
   }
 
+  // Host binding for the host-agnostic sources (env token, bare config
+  // token): they carry no host of their own, so they apply only while the
+  // discovery host is the host this process was bound to at startup — the
+  // same rule source 1 enforces for itself by comparing the repo URL's
+  // host. `boundHost` stays undefined when no startup host is known or the
+  // value is unparseable; the comparison below then fails closed.
+  let boundHost: string | undefined;
+  if (options.boundBaseUrl !== undefined) {
+    try {
+      boundHost = new URL(options.boundBaseUrl).host;
+    } catch {
+      boundHost = undefined;
+    }
+  }
+  const hostAgnosticAllowed =
+    boundHost !== undefined && parsed !== undefined && boundHost === parsed.host;
+
   const candidates: CandidateCredential[] = [];
   let gitAvailable = true;
 
@@ -711,14 +863,37 @@ async function discoverCredentialsForHostCore(
   }
 
   if (parsed) {
-    // Source 2: [<section> "<baseUrl>"] token / bare [<section>] token via git config.
-    const configToken = await gitConfigTokenForUrl(options.baseUrl, sources.configSection, cwd, env);
-    if (configToken.unavailable) {
+    // Source 2: [<section> "<baseUrl>"] token via git config. The `--url`
+    // lookup returns the best URL-matched subsection value, falling back to
+    // the bare `[<section>] token` section; the second query observes the
+    // bare section alone, so the fallback is classified: a bare token is
+    // host-agnostic and follows the same bound-host rule as the env token
+    // (source 3), while a subsection value is host-scoped and applies
+    // wherever its URL pattern matches.
+    const urlToken = await gitConfigTokenForUrl(options.baseUrl, sources.configSection, cwd, env);
+    const bareToken = await gitConfigBareToken(sources.configSection, cwd, env);
+    if (urlToken.unavailable || bareToken.unavailable) {
       gitAvailable = false;
-    } else if (configToken.token) {
+    } else if (urlToken.token !== undefined) {
+      // Host-scoped when the bare section is absent or holds a different
+      // value; identical values classify as bare (conservative — a scoped
+      // section repeating the bare token is treated as host-agnostic).
+      const isBare = bareToken.token !== undefined && urlToken.token === bareToken.token;
+      if (!isBare || hostAgnosticAllowed) {
+        candidates.push({
+          source: sources.configSource,
+          secret: urlToken.token,
+          schemes: sources.tokenSchemes,
+          status: "pending",
+          nextSchemeIndex: 0,
+        });
+      }
+    } else if (bareToken.token !== undefined && hostAgnosticAllowed) {
+      // Degenerate shape (bare value present, --url lookup empty) — the
+      // bare token is host-agnostic, so the bound-host rule applies.
       candidates.push({
         source: sources.configSource,
-        secret: configToken.token,
+        secret: bareToken.token,
         schemes: sources.tokenSchemes,
         status: "pending",
         nextSchemeIndex: 0,
@@ -726,16 +901,21 @@ async function discoverCredentialsForHostCore(
     }
   }
 
-  // Source 3: <ENV>_TOKEN env (always collected, regardless of host).
-  const envToken = env[sources.envTokenVar];
-  if (envToken) {
-    candidates.push({
-      source: "env",
-      secret: envToken,
-      schemes: sources.tokenSchemes,
-      status: "pending",
-      nextSchemeIndex: 0,
-    });
+  // Source 3: <ENV>_TOKEN env — host-agnostic (no host information of its
+  // own), so it is collected only when the discovery host is the
+  // startup-bound host. A runtime base_url switch to a foreign instance
+  // must never carry it along.
+  if (hostAgnosticAllowed) {
+    const envToken = env[sources.envTokenVar];
+    if (envToken) {
+      candidates.push({
+        source: "env",
+        secret: envToken,
+        schemes: sources.tokenSchemes,
+        status: "pending",
+        nextSchemeIndex: 0,
+      });
+    }
   }
 
   // Source 4: the credential git itself would use (git credential fill).
@@ -849,8 +1029,13 @@ async function discoverConfigCore(
       : selected
         ? `${selected.owner}/${selected.repo}`
         : undefined;
+  // The resolved startup host becomes the bound host for the host-agnostic
+  // sources (env token, bare config token): at startup the discovery host
+  // IS the bound host, so normal startup collects them exactly as before;
+  // later runtime re-discovery passes the same host back (server.ts) so a
+  // configure-time base_url switch to another instance drops them.
   const { candidates, gitAvailable } = await discoverCredentialsForHostCore(
-    { baseUrl, cwd, env, repoPath },
+    { baseUrl, cwd, env, repoPath, boundBaseUrl: baseUrl },
     sources,
   );
 

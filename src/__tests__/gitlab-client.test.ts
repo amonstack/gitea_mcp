@@ -65,6 +65,38 @@ describe("GitLabClient", () => {
     expect(lastCall(fetchMock).url).toBe("https://gl.example/api/v4/projects/o%2Fr/issues");
   });
 
+  it("strips embedded userinfo from the baseUrl so it never reaches status output (audit F3)", async () => {
+    const fetchMock = stubFetch(buildResponse([]));
+    const client = new GitLabClient({ baseUrl: "https://oauth2:gl-secret@gitlab.example/", token: "t" });
+    await client.listIssues({ owner: "o", repo: "r" });
+    // Requests go to the bare host; the credential in the URL userinfo is
+    // dropped, not carried along or echoed.
+    expect(lastCall(fetchMock).url).toBe("https://gitlab.example/api/v4/projects/o%2Fr/issues");
+    expect(client.getBaseUrl()).toBe("https://gitlab.example");
+    const statusBaseUrl = client.getCredentialStatus().baseUrl ?? "";
+    expect(statusBaseUrl).not.toContain("gl-secret");
+    expect(statusBaseUrl).not.toContain("oauth2:");
+  });
+
+  it("rejects a baseUrl with a non-http protocol", () => {
+    expect(() => new GitLabClient({ baseUrl: "ftp://gitlab.example", token: "t" })).toThrow(
+      "must use http or https",
+    );
+  });
+
+  it("rejects an unparseable baseUrl without echoing the raw value (audit F3)", () => {
+    const raw = "https://oauth2:gl-secret@not a url";
+    expect(() => new GitLabClient({ baseUrl: raw, token: "t" })).toThrow("Invalid GitLab baseUrl");
+    try {
+      new GitLabClient({ baseUrl: raw, token: "t" });
+    } catch (err) {
+      // The parse-failure message must not carry the raw value: it cannot be
+      // sanitized and may hold embedded credentials.
+      expect((err as Error).message).not.toContain("gl-secret");
+      expect((err as Error).message).not.toContain(raw);
+    }
+  });
+
   it("throws GitLabNotConfiguredError before any fetch when unconfigured", async () => {
     const fetchMock = stubFetch(buildResponse({}));
     const client = new GitLabClient({});
@@ -555,6 +587,15 @@ describe("GitLabClient", () => {
     );
   });
 
+  it("list_pull_requests always sends an explicit state (defaults to opened)", async () => {
+    const fetchMock = stubFetch(buildResponse([]));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    await client.listPullRequests({ owner: "o", repo: "r" });
+    // Mirrors the Gitea client: Gitea 29.0 changed its list default from all
+    // to open (go-gitea/gitea#40078), so both platforms filter identically.
+    expect(lastCall(fetchMock).url).toBe("https://gl.example/api/v4/projects/o%2Fr/merge_requests?state=opened");
+  });
+
   it("list_pull_requests rejects sort values GitLab cannot order by", async () => {
     const fetchMock = stubFetch(buildResponse([]));
     const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
@@ -648,6 +689,553 @@ describe("GitLabClient", () => {
     );
   });
 
+  // ── Branches ──
+
+  it("listBranches lists repository branches with pagination", async () => {
+    const fetchMock = stubFetch(buildResponse([{ name: "main" }]));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const result = await client.listBranches({ owner: "o", repo: "r", page: 1, limit: 30 });
+    expect(lastCall(fetchMock).url).toBe(
+      "https://gl.example/api/v4/projects/o%2Fr/repository/branches?page=1&per_page=30",
+    );
+    expect(lastCall(fetchMock).init.method).toBe("GET");
+    expect(result).toEqual([{ name: "main" }]);
+  });
+
+  it("getBranch URL-encodes a slash-containing branch name", async () => {
+    const fetchMock = stubFetch(buildResponse({ name: "feature/login-flow" }));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const result = await client.getBranch("o", "r", "feature/login-flow");
+    expect(lastCall(fetchMock).url).toBe(
+      "https://gl.example/api/v4/projects/o%2Fr/repository/branches/feature%2Flogin-flow",
+    );
+    expect(lastCall(fetchMock).init.method).toBe("GET");
+    expect(result).toEqual({ name: "feature/login-flow" });
+  });
+
+  it("getBranch propagates 404 for a missing branch", async () => {
+    stubFetch(buildResponse("{\"message\":\"404 Branch Not Found\"}", 404, "Not Found"));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const err: GitLabApiError = await client.getBranch("o", "r", "nope").then(
+      () => null,
+      (e) => e,
+    );
+    expect(err).toBeInstanceOf(GitLabApiError);
+    expect(err.status).toBe(404);
+  });
+
+  it("createBranch posts branch and ref", async () => {
+    const fetchMock = stubFetch(buildResponse({ name: "release-1" }));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const result = await client.createBranch({
+      owner: "o", repo: "r", new_branch_name: "release-1", old_branch_name: "main",
+    });
+    const { url, init } = lastCall(fetchMock);
+    expect(url).toBe("https://gl.example/api/v4/projects/o%2Fr/repository/branches");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(init.body as string)).toEqual({ branch: "release-1", ref: "main" });
+    expect(result).toEqual({ name: "release-1" });
+  });
+
+  it("createBranch resolves the project default branch when the source ref is omitted", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(buildResponse({ default_branch: "main" }))
+      .mockResolvedValueOnce(buildResponse({ name: "release-1" }));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    await client.createBranch({ owner: "o", repo: "r", new_branch_name: "release-1" });
+    expect(fetchMock.mock.calls[0][0]).toBe("https://gl.example/api/v4/projects/o%2Fr");
+    expect(fetchMock.mock.calls[1][0]).toBe(
+      "https://gl.example/api/v4/projects/o%2Fr/repository/branches",
+    );
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body as string)).toEqual({
+      branch: "release-1",
+      ref: "main",
+    });
+  });
+
+  it("deleteBranch sends DELETE to the encoded branch path", async () => {
+    const fetchMock = stubFetch(buildResponse(undefined, 204));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const result = await client.deleteBranch("o", "r", "feature/login-flow");
+    expect(lastCall(fetchMock).url).toBe(
+      "https://gl.example/api/v4/projects/o%2Fr/repository/branches/feature%2Flogin-flow",
+    );
+    expect(lastCall(fetchMock).init.method).toBe("DELETE");
+    expect(result).toBeUndefined();
+  });
+
+  it("deleteBranch propagates the protected-branch 403", async () => {
+    stubFetch(
+      buildResponse("{\"message\":\"protected branch\"}", 403, "Forbidden"),
+    );
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const err: GitLabApiError = await client.deleteBranch("o", "r", "main").then(
+      () => null,
+      (e) => e,
+    );
+    expect(err).toBeInstanceOf(GitLabApiError);
+    expect(err.status).toBe(403);
+  });
+
+  it("compareCommits maps base/head to the from/to query params", async () => {
+    const fetchMock = stubFetch(
+      buildResponse({ commit: {}, commits: [], compare_same_ref: false }),
+    );
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const result = await client.compareCommits({ owner: "o", repo: "r", base: "main", head: "feature" });
+    expect(lastCall(fetchMock).url).toBe(
+      "https://gl.example/api/v4/projects/o%2Fr/repository/compare?from=main&to=feature",
+    );
+    expect(result).toEqual({ commit: {}, commits: [], compare_same_ref: false });
+  });
+
+  it("compareCommits URL-encodes slash-containing refs in the query", async () => {
+    const fetchMock = stubFetch(buildResponse({ commits: [] }));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    await client.compareCommits({ owner: "o", repo: "r", base: "release/1.0", head: "feature/x" });
+    // URLSearchParams encodes '/' as %2F within query values.
+    expect(lastCall(fetchMock).url).toBe(
+      "https://gl.example/api/v4/projects/o%2Fr/repository/compare?from=release%2F1.0&to=feature%2Fx",
+    );
+  });
+
+  // ── Pull request reviews (GitLab approximation) ──
+
+  it("list_pull_reviews merges approvals and non-system notes into review entries", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        buildResponse({
+          approved: true,
+          approvals_required: 1,
+          approvals_left: 0,
+          approved_by: [{ user: { id: 7, username: "alice" } }],
+        }),
+      )
+      .mockResolvedValueOnce(
+        buildResponse([
+          { id: 11, body: "looks good", author: { id: 7, username: "alice" }, system: false, created_at: "2026-01-02T00:00:00Z" },
+          { id: 12, body: "alice approved this merge request", author: { id: 1, username: "root" }, system: true },
+        ]),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const reviews = await client.listPullReviews({ owner: "o", repo: "r", index: 9 });
+    expect(fetchMock.mock.calls[0][0]).toBe("https://gl.example/api/v4/projects/o%2Fr/merge_requests/9/approvals");
+    expect(fetchMock.mock.calls[1][0]).toBe(
+      "https://gl.example/api/v4/projects/o%2Fr/merge_requests/9/notes?sort=asc&order_by=created_at",
+    );
+    // The approval becomes an APPROVED review keyed by the approver's user ID;
+    // the system note is excluded, the regular note becomes a COMMENT review.
+    expect(reviews).toEqual([
+      { id: 7, user: { id: 7, username: "alice" }, state: "APPROVED", body: "", official: true, comments_count: 0 },
+      { id: 11, user: { id: 7, username: "alice" }, state: "COMMENT", body: "looks good", comments_count: 0, submitted_at: "2026-01-02T00:00:00Z" },
+    ]);
+  });
+
+  it("list_pull_reviews forwards pagination to the notes page", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(buildResponse({ approved_by: [] }))
+      .mockResolvedValueOnce(buildResponse([]));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    await client.listPullReviews({ owner: "o", repo: "r", index: 9, page: 2, limit: 25 });
+    expect(fetchMock.mock.calls[1][0]).toBe(
+      "https://gl.example/api/v4/projects/o%2Fr/merge_requests/9/notes?sort=asc&order_by=created_at&page=2&per_page=25",
+    );
+    expect(fetchMock.mock.calls[0][0]).toBe("https://gl.example/api/v4/projects/o%2Fr/merge_requests/9/approvals");
+  });
+
+  it("get_pull_review reads the merge-request note with that id", async () => {
+    const fetchMock = stubFetch(buildResponse({ id: 33, body: "please fix", author: { id: 7 } }));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const review = await client.getPullReview("o", "r", 9, 33);
+    expect(lastCall(fetchMock).url).toBe("https://gl.example/api/v4/projects/o%2Fr/merge_requests/9/notes/33");
+    expect(review).toEqual({ id: 33, user: { id: 7 }, state: "COMMENT", body: "please fix" });
+  });
+
+  it("create_pull_review APPROVE calls the approve API and posts the body as a note", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(buildResponse({ approved: true, approved_by: [{ user: { id: 42, username: "me" } }] }))
+      .mockResolvedValueOnce(buildResponse({ id: 51, body: "LGTM", author: { id: 42 } }));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const review = await client.createPullReview({ owner: "o", repo: "r", index: 9, event: "APPROVE", body: "LGTM" });
+    expect(fetchMock.mock.calls[0][0]).toBe("https://gl.example/api/v4/projects/o%2Fr/merge_requests/9/approve");
+    expect(fetchMock.mock.calls[1][0]).toBe("https://gl.example/api/v4/projects/o%2Fr/merge_requests/9/notes");
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body as string)).toEqual({ body: "LGTM" });
+    expect(review).toEqual({
+      id: 42,
+      user: { id: 42, username: "me" },
+      state: "APPROVED",
+      body: "LGTM",
+      official: true,
+      comments_count: 0,
+    });
+  });
+
+  it("create_pull_review APPROVE without a body skips the note", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(buildResponse({ approved_by: [] }));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const review = await client.createPullReview({ owner: "o", repo: "r", index: 9, event: "APPROVE" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(review).toEqual({ id: 0, state: "APPROVED", body: "", official: true, comments_count: 0 });
+  });
+
+  it("create_pull_review REQUEST_CHANGES posts a note then unapproves (403 tolerated)", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(buildResponse({ id: 61, body: "needs work", author: { id: 9 } }))
+      .mockResolvedValueOnce(buildResponse("403 Forbidden", 403, "Forbidden"));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const review = await client.createPullReview({ owner: "o", repo: "r", index: 9, event: "REQUEST_CHANGES", body: "needs work" });
+    expect(fetchMock.mock.calls[0][0]).toBe("https://gl.example/api/v4/projects/o%2Fr/merge_requests/9/notes");
+    expect(fetchMock.mock.calls[1][0]).toBe("https://gl.example/api/v4/projects/o%2Fr/merge_requests/9/unapprove");
+    expect(review).toEqual({ id: 61, user: { id: 9 }, state: "REQUEST_CHANGES", body: "needs work", comments_count: 0 });
+  });
+
+  it("create_pull_review REQUEST_CHANGES rethrows non-403/404 unapprove errors", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(buildResponse({ id: 61, body: "needs work", author: { id: 9 } }))
+      .mockResolvedValueOnce(buildResponse("boom", 500, "Internal Server Error"));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    await expect(
+      client.createPullReview({ owner: "o", repo: "r", index: 9, event: "REQUEST_CHANGES", body: "needs work" }),
+    ).rejects.toThrow(GitLabApiError);
+  });
+
+  it("create_pull_review COMMENT posts a plain note", async () => {
+    const fetchMock = stubFetch(buildResponse({ id: 71, body: "fyi", author: { id: 3 } }));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const review = await client.createPullReview({ owner: "o", repo: "r", index: 9, event: "COMMENT", body: "fyi" });
+    expect(lastCall(fetchMock).url).toBe("https://gl.example/api/v4/projects/o%2Fr/merge_requests/9/notes");
+    expect(JSON.parse(lastCall(fetchMock).init.body as string)).toEqual({ body: "fyi" });
+    expect(review).toEqual({ id: 71, user: { id: 3 }, state: "COMMENT", body: "fyi", comments_count: 0 });
+  });
+
+  it("create_pull_review COMMENT without body or line comments is a typed 400", async () => {
+    const fetchMock = stubFetch(buildResponse({}));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    await expect(
+      client.createPullReview({ owner: "o", repo: "r", index: 9, event: "COMMENT" }),
+    ).rejects.toThrow(GitLabApiError);
+    // Client-side validation: nothing reaches the network.
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("create_pull_review anchors line comments as discussions via the MR diff refs", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        buildResponse({ iid: 9, diff_refs: { base_sha: "base", start_sha: "start", head_sha: "head" } }),
+      )
+      .mockResolvedValueOnce(buildResponse({ id: "d1", notes: [{ id: 81, body: "c1" }] }))
+      .mockResolvedValueOnce(buildResponse({ id: "d2", notes: [{ id: 82, body: "c2" }] }));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const review = await client.createPullReview({
+      owner: "o",
+      repo: "r",
+      index: 9,
+      event: "COMMENT",
+      comments: [
+        { path: "src/a.ts", line: 12, body: "c1" },
+        { path: "src/b.ts", line: 3, side: "old", body: "c2" },
+      ],
+    });
+    // The MR itself is read first for the diff SHAs the position needs.
+    expect(fetchMock.mock.calls[0][0]).toBe("https://gl.example/api/v4/projects/o%2Fr/merge_requests/9");
+    expect(fetchMock.mock.calls[1][0]).toBe("https://gl.example/api/v4/projects/o%2Fr/merge_requests/9/discussions");
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body as string)).toEqual({
+      body: "c1",
+      position: {
+        position_type: "text",
+        base_sha: "base",
+        start_sha: "start",
+        head_sha: "head",
+        old_path: "src/a.ts",
+        new_path: "src/a.ts",
+        new_line: 12,
+      },
+    });
+    expect(JSON.parse(fetchMock.mock.calls[2][1].body as string)).toEqual({
+      body: "c2",
+      position: {
+        position_type: "text",
+        base_sha: "base",
+        start_sha: "start",
+        head_sha: "head",
+        old_path: "src/b.ts",
+        new_path: "src/b.ts",
+        old_line: 3,
+      },
+    });
+    expect(review).toEqual({ id: 0, state: "COMMENT", body: "", comments_count: 2 });
+  });
+
+  it("create_pull_review rejects line comments when the MR has no diff_refs", async () => {
+    const fetchMock = stubFetch(buildResponse({ iid: 9, diff_refs: null }));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    await expect(
+      client.createPullReview({
+        owner: "o",
+        repo: "r",
+        index: 9,
+        event: "COMMENT",
+        comments: [{ path: "a.ts", line: 1, body: "x" }],
+      }),
+    ).rejects.toThrow(/diff_refs/);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("update_pull_review PUTs the merge-request note body", async () => {
+    const fetchMock = stubFetch(
+      buildResponse({ id: 33, body: "reworded", author: { id: 7 }, created_at: "2026-01-02T00:00:00Z" }),
+    );
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const review = await client.updatePullReview({
+      owner: "o", repo: "r", index: 9, id: 33, body: "reworded",
+    });
+    const { url, init } = lastCall(fetchMock);
+    expect(url).toBe("https://gl.example/api/v4/projects/o%2Fr/merge_requests/9/notes/33");
+    expect(init.method).toBe("PUT");
+    expect(JSON.parse(init.body as string)).toEqual({ body: "reworded" });
+    expect(review).toEqual({
+      id: 33,
+      user: { id: 7 },
+      state: "COMMENT",
+      body: "reworded",
+      submitted_at: "2026-01-02T00:00:00Z",
+    });
+  });
+
+  it("resolve_review_comment locates the wrapping discussion and flips resolved=true", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        buildResponse([
+          { id: "d0", notes: [{ id: 30, body: "other" }] },
+          { id: "d1", notes: [{ id: 31, body: "thread" }] },
+        ]),
+      )
+      .mockResolvedValueOnce(buildResponse(undefined, 200));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const result = await client.resolveReviewComment({
+      owner: "o", repo: "r", index: 9, id: 31, resolved: true,
+    });
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      "https://gl.example/api/v4/projects/o%2Fr/merge_requests/9/discussions?per_page=100&page=1",
+    );
+    const [resolveUrl, resolveInit] = fetchMock.mock.calls[1];
+    expect(resolveUrl).toBe(
+      "https://gl.example/api/v4/projects/o%2Fr/merge_requests/9/discussions/d1?resolved=true",
+    );
+    expect((resolveInit as RequestInit).method).toBe("PUT");
+    expect(result).toBeUndefined();
+  });
+
+  it("resolve_review_comment sends resolved=false to un-resolve", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(buildResponse([{ id: "d1", notes: [{ id: 31, body: "thread" }] }]))
+      .mockResolvedValueOnce(buildResponse(undefined, 200));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    await client.resolveReviewComment({ owner: "o", repo: "r", index: 9, id: 31, resolved: false });
+    expect(fetchMock.mock.calls[1][0]).toBe(
+      "https://gl.example/api/v4/projects/o%2Fr/merge_requests/9/discussions/d1?resolved=false",
+    );
+  });
+
+  it("resolve_review_comment encodes a special-character discussion id into the resolve URL", async () => {
+    // The discussion id is an API-returned value; `/`, `?` and `#` in it must
+    // stay inside the path segment instead of rewriting the request URL.
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        buildResponse([{ id: "abc/123?x=1#frag", notes: [{ id: 31, body: "thread" }] }]),
+      )
+      .mockResolvedValueOnce(buildResponse(undefined, 200));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    await client.resolveReviewComment({ owner: "o", repo: "r", index: 9, id: 31, resolved: true });
+    expect(fetchMock.mock.calls[1][0]).toBe(
+      "https://gl.example/api/v4/projects/o%2Fr/merge_requests/9/discussions/abc%2F123%3Fx%3D1%23frag?resolved=true",
+    );
+  });
+
+  it("resolve_review_comment pages discussions and fails typed 404 for an unknown note", async () => {
+    const fullPage = Array.from({ length: 100 }, (_, i) => ({
+      id: `d${i}`,
+      notes: [{ id: 1000 + i, body: "x" }],
+    }));
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(buildResponse(fullPage))
+      .mockResolvedValueOnce(buildResponse([]));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    await expect(
+      client.resolveReviewComment({ owner: "o", repo: "r", index: 9, id: 999, resolved: true }),
+    ).rejects.toThrow(GitLabApiError);
+    // The second page was fetched before the typed 404; no resolve request went out.
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1][0]).toBe(
+      "https://gl.example/api/v4/projects/o%2Fr/merge_requests/9/discussions?per_page=100&page=2",
+    );
+  });
+
+  it("reply_review_comment posts into the wrapping discussion and reads the note", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(buildResponse([{ id: "d1", notes: [{ id: 31, body: "thread" }] }]))
+      .mockResolvedValueOnce(buildResponse({ id: 77, body: "fixed", author: { id: 5 }, created_at: "2026-02-03T00:00:00Z" }));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const comment = await client.replyReviewComment({
+      owner: "o", repo: "r", index: 9, id: 31, body: "fixed",
+    });
+    const [replyUrl, replyInit] = fetchMock.mock.calls[1];
+    expect(replyUrl).toBe(
+      "https://gl.example/api/v4/projects/o%2Fr/merge_requests/9/discussions/d1/notes",
+    );
+    expect((replyInit as RequestInit).method).toBe("POST");
+    expect(JSON.parse((replyInit as RequestInit).body as string)).toEqual({ body: "fixed" });
+    expect(comment).toEqual({
+      id: 77,
+      body: "fixed",
+      user: { id: 5 },
+      path: "",
+      created_at: "2026-02-03T00:00:00Z",
+    });
+  });
+
+  it("reply_review_comment encodes a special-character discussion id into the reply URL", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        buildResponse([{ id: "abc/123?x=1#frag", notes: [{ id: 31, body: "thread" }] }]),
+      )
+      .mockResolvedValueOnce(
+        buildResponse({ id: 77, body: "fixed", author: { id: 5 }, created_at: "2026-02-03T00:00:00Z" }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    await client.replyReviewComment({ owner: "o", repo: "r", index: 9, id: 31, body: "fixed" });
+    expect(fetchMock.mock.calls[1][0]).toBe(
+      "https://gl.example/api/v4/projects/o%2Fr/merge_requests/9/discussions/abc%2F123%3Fx%3D1%23frag/notes",
+    );
+  });
+
+  it("reply_review_comment tolerates a discussion-shaped response", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(buildResponse([{ id: "d1", notes: [{ id: 31, body: "thread" }] }]))
+      .mockResolvedValueOnce(
+        buildResponse({ id: "d1", notes: [{ id: 31, body: "thread" }, { id: 78, body: "also fixed", author: { id: 5 } }] }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const comment = await client.replyReviewComment({
+      owner: "o", repo: "r", index: 9, id: 31, body: "also fixed",
+    });
+    expect(comment).toEqual({ id: 78, body: "also fixed", user: { id: 5 }, path: "", created_at: undefined });
+  });
+
+  it("reply_review_comment fails typed on an empty (204) reply response", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(buildResponse([{ id: "d1", notes: [{ id: 31, body: "thread" }] }]))
+      .mockResolvedValueOnce(buildResponse(undefined, 204));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    await expect(
+      client.replyReviewComment({ owner: "o", repo: "r", index: 9, id: 31, body: "x" }),
+    ).rejects.toThrow(GitLabApiError);
+  });
+
+  it("reply_review_comment fails typed when the discussion response carries no notes", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(buildResponse([{ id: "d1", notes: [{ id: 31, body: "thread" }] }]))
+      .mockResolvedValueOnce(buildResponse({ id: "d1", notes: [] }));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    // The typed error carries context — never a native "Cannot use 'in' operator".
+    await expect(
+      client.replyReviewComment({ owner: "o", repo: "r", index: 9, id: 31, body: "x" }),
+    ).rejects.toThrow(/produced no note/);
+  });
+
+  it("list_pull_review_comments flattens discussions into the shared comment shape", async () => {
+    const fetchMock = stubFetch(
+      buildResponse([
+        {
+          id: "d1",
+          notes: [{ id: 31, body: "thread starter", author: { id: 7 }, path: "src/a.ts", created_at: "2026-01-01T00:00:00Z" }],
+        },
+        {
+          id: "d2",
+          notes: [
+            { id: 99, body: "system note", author: { id: 1 }, system: true },
+            { id: 32, body: "reply", author: { id: 5 }, created_at: "2026-01-02T00:00:00Z" },
+          ],
+        },
+      ]),
+    );
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const comments = await client.listPullReviewComments({ owner: "o", repo: "r", index: 9 });
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      "https://gl.example/api/v4/projects/o%2Fr/merge_requests/9/discussions?per_page=100&page=1",
+    );
+    // System notes are audit-trail entries, not review comments — excluded.
+    expect(comments).toEqual([
+      { id: 31, body: "thread starter", user: { id: 7 }, path: "src/a.ts", created_at: "2026-01-01T00:00:00Z", updated_at: undefined },
+      { id: 32, body: "reply", user: { id: 5 }, path: "", created_at: "2026-01-02T00:00:00Z", updated_at: undefined },
+    ]);
+  });
+
+  it("list_pull_review_comments pages until a short page and honors page/limit", async () => {
+    const fullPage = Array.from({ length: 100 }, (_, i) => ({
+      id: `d${i}`,
+      notes: [{ id: i + 1, body: "x", author: { id: 1 } }],
+    }));
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(buildResponse(fullPage))
+      .mockResolvedValueOnce(buildResponse([{ id: "dz", notes: [{ id: 500, body: "last", author: { id: 2 } }] }]));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const comments = await client.listPullReviewComments({ owner: "o", repo: "r", index: 9, page: 2, limit: 25 });
+    // The caller's page/limit drive the discussion paging, which stops after
+    // the first short page.
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      "https://gl.example/api/v4/projects/o%2Fr/merge_requests/9/discussions?per_page=25&page=2",
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(comments.map((c) => c.id)).toContain(500);
+    expect(comments).toHaveLength(101);
+  });
+
+  it("list_pull_review_comments returns [] for a merge request without discussions", async () => {
+    const fetchMock = stubFetch(buildResponse([]));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const comments = await client.listPullReviewComments({ owner: "o", repo: "r", index: 9 });
+    expect(lastCall(fetchMock).url).toBe(
+      "https://gl.example/api/v4/projects/o%2Fr/merge_requests/9/discussions?per_page=100&page=1",
+    );
+    expect(comments).toEqual([]);
+  });
+
   // ── Pipelines (Actions group) ──
 
   it("list_action_runs lists pipelines (plural) and wraps the response", async () => {
@@ -695,6 +1283,83 @@ describe("GitLabClient", () => {
     const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
     await expect(client.rerunActionRunFailedJobs("o", "r", 5)).rejects.toThrow(GitLabUnsupportedError);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  // ── Issue assignees (bulk add/remove) ──
+
+  it("addIssueAssignees resolves member IDs and PUTs add_assignee_ids", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(buildResponse([{ id: 42, username: "alice" }]))
+      .mockResolvedValueOnce(buildResponse([{ id: 43, username: "bob" }]))
+      .mockResolvedValueOnce(buildResponse({ iid: 7, assignees: [{ id: 42 }, { id: 43 }] }));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const result = await client.addIssueAssignees("o", "r", 7, ["alice", "bob"]);
+    expect(fetchMock.mock.calls[0][0]).toBe("https://gl.example/api/v4/projects/o%2Fr/members/all?query=alice");
+    expect(fetchMock.mock.calls[1][0]).toBe("https://gl.example/api/v4/projects/o%2Fr/members/all?query=bob");
+    expect(fetchMock.mock.calls[2][0]).toBe("https://gl.example/api/v4/projects/o%2Fr/issues/7");
+    expect(fetchMock.mock.calls[2][1].method).toBe("PUT");
+    expect(JSON.parse(fetchMock.mock.calls[2][1].body as string)).toEqual({ add_assignee_ids: [42, 43] });
+    expect(result).toEqual({ iid: 7, assignees: [{ id: 42 }, { id: 43 }] });
+  });
+
+  it("removeIssueAssignees PUTs remove_assignee_ids", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(buildResponse([{ id: 42, username: "alice" }]))
+      .mockResolvedValueOnce(buildResponse({ iid: 7, assignees: [] }));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    await client.removeIssueAssignees("o", "r", 7, ["alice"]);
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body as string)).toEqual({ remove_assignee_ids: [42] });
+  });
+
+  it("addIssueAssignees errors explicitly when a username is not a project member", async () => {
+    stubFetch(buildResponse([{ id: 42, username: "someone-else" }]));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    await expect(client.addIssueAssignees("o", "r", 7, ["nobody"])).rejects.toThrow(
+      "assignee 'nobody' is not a member of project o/r",
+    );
+  });
+
+  // ── Pipeline jobs / trace / delete (Actions deepening mirrors) ──
+
+  it("listWorkflowJobs lists the pipeline's jobs and wraps them with total_count", async () => {
+    const jobs = [{ id: 11, name: "build", status: "success" }, { id: 12, name: "test", status: "failed" }];
+    const fetchMock = stubFetch(buildResponse(jobs));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const result = await client.listWorkflowJobs({ owner: "o", repo: "r", runId: 5, status: "failed", page: 2, limit: 50 });
+    expect(lastCall(fetchMock).url).toBe(
+      "https://gl.example/api/v4/projects/o%2Fr/pipelines/5/jobs?scope%5B%5D=failed&page=2&per_page=50",
+    );
+    expect(result.total_count).toBe(2);
+    expect(result.jobs).toEqual(jobs);
+  });
+
+  it("listWorkflowJobs omits the query when no filters", async () => {
+    const fetchMock = stubFetch(buildResponse([{ id: 11 }]));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    await client.listWorkflowJobs({ owner: "o", repo: "r", runId: 5 });
+    expect(lastCall(fetchMock).url).toBe("https://gl.example/api/v4/projects/o%2Fr/pipelines/5/jobs");
+  });
+
+  it("getWorkflowJobLogs returns the raw trace text (not JSON-parsed)", async () => {
+    const trace = "Job started 2026-01-01\n$ npm test\nall green\n";
+    const fetchMock = stubFetch(buildResponse(trace));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const result = await client.getWorkflowJobLogs("o", "r", 88);
+    expect(lastCall(fetchMock).url).toBe("https://gl.example/api/v4/projects/o%2Fr/jobs/88/trace");
+    expect(result).toBe(trace);
+  });
+
+  it("deleteWorkflowRun DELETEs the pipeline", async () => {
+    const fetchMock = stubFetch(buildResponse(undefined, 202));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    await client.deleteWorkflowRun("o", "r", 5);
+    const { url, init } = lastCall(fetchMock);
+    expect(url).toBe("https://gl.example/api/v4/projects/o%2Fr/pipelines/5");
+    expect(init.method).toBe("DELETE");
   });
 
   // ── Releases (tag_name addressing) ──
@@ -804,15 +1469,160 @@ describe("GitLabClient", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  // ── Projects placeholder (parity with the Gitea client) ──
+  // ── Repository contents & code search (GitLab mirrors) ──
 
-  it("projects stay placeholders: list returns [] and get reports 404 semantics", async () => {
+  it("getFileContents GETs the files API, resolves the default branch when ref is omitted, and decodes base64", async () => {
+    const fetchMock = stubFetch(
+      buildResponse({
+        file_name: "README.md",
+        file_path: "docs/README.md",
+        size: 5,
+        encoding: "base64",
+        content: Buffer.from("hello", "utf-8").toString("base64"),
+        ref: "main",
+        blob_id: "b1",
+        last_commit_id: "c1",
+      }),
+    ).mockImplementationOnce(async () =>
+      buildResponse({ id: 1, default_branch: "main", name: "r" }),
+    );
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const entry = await client.getFileContents({ owner: "o", repo: "r", filepath: "docs/README.md" });
+    expect(Array.isArray(entry)).toBe(false);
+    const file = entry as { content: string; encoding?: string; path: string; sha: string; type: string };
+    expect(file.content).toBe("hello");
+    expect(file.encoding).toBeUndefined();
+    expect(file.path).toBe("docs/README.md");
+    expect(file.sha).toBe("b1");
+    expect(file.type).toBe("file");
+    expect(fetchMock.mock.calls[0][0]).toBe("https://gl.example/api/v4/projects/o%2Fr");
+    // GitLab documents the file path fully URL-encoded (slash as %2F).
+    expect(fetchMock.mock.calls[1][0]).toBe(
+      "https://gl.example/api/v4/projects/o%2Fr/repository/files/docs%2FREADME.md?ref=main",
+    );
+  });
+
+  it("getFileContents passes an explicit ref without a project lookup", async () => {
+    const fetchMock = stubFetch(
+      buildResponse({
+        file_name: "a.ts", file_path: "a.ts", size: 1, encoding: "base64",
+        content: Buffer.from("x", "utf-8").toString("base64"), blob_id: "b", last_commit_id: "c",
+      }),
+    );
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    await client.getFileContents({ owner: "o", repo: "r", filepath: "a.ts", ref: "dev" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(lastCall(fetchMock).url).toBe(
+      "https://gl.example/api/v4/projects/o%2Fr/repository/files/a.ts?ref=dev",
+    );
+  });
+
+  it("searchCode queries project-scoped blob search and maps hits onto the shared envelope", async () => {
+    const fetchMock = stubFetch(
+      buildResponse([
+        { basename: "server", data: "const x = 1", path: "src/server.ts", filename: "server.ts", startline: 7 },
+      ]),
+    );
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const result = await client.searchCode({ owner: "o", repo: "r", q: "const x", page: 1, limit: 20 });
+    expect(result.total_count).toBe(1);
+    expect(result.items[0]).toMatchObject({ name: "server", path: "src/server.ts" });
+    expect(result.items[0].text_matches?.[0].text).toBe("const x = 1");
+    expect(lastCall(fetchMock).url).toBe(
+      "https://gl.example/api/v4/projects/o%2Fr/search?scope=blobs&search=const+x&page=1&per_page=20",
+    );
+  });
+
+  it("searchCode passes an explicit ref through to the blob search query", async () => {
+    const fetchMock = stubFetch(buildResponse([]));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const result = await client.searchCode({ owner: "o", repo: "r", q: "x", ref: "dev" });
+    expect(result.total_count).toBe(0);
+    expect(lastCall(fetchMock).url).toBe(
+      "https://gl.example/api/v4/projects/o%2Fr/search?scope=blobs&search=x&ref=dev",
+    );
+  });
+
+  // ── Commit maintenance (GitLab cherry-pick / revert mirrors) ──
+
+  it("cherryPickCommit POSTs cherry_pick with the branch body and maps the commit result", async () => {
+    const fetchMock = stubFetch(
+      buildResponse({
+        id: "newsha",
+        web_url: "https://gl.example/o/r/-/commit/newsha",
+        message: "Fix",
+        author_name: "A",
+        author_email: "a@x",
+        committer_name: "A",
+        committer_email: "a@x",
+        committed_date: "2026-01-01T00:00:00Z",
+      }),
+    );
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const result = await client.cherryPickCommit({ owner: "o", repo: "r", sha: "abc", branch: "release" });
+    expect(result.commit).toMatchObject({ sha: "newsha", message: "Fix", html_url: "https://gl.example/o/r/-/commit/newsha" });
+    const { url, init } = lastCall(fetchMock);
+    expect(url).toBe("https://gl.example/api/v4/projects/o%2Fr/repository/commits/abc/cherry_pick");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(String(init.body))).toEqual({ branch: "release" });
+  });
+
+  it("revertCommit resolves the default branch when none is given", async () => {
+    const fetchMock = stubFetch(
+      buildResponse({ id: "rv", web_url: "https://gl.example/o/r/-/commit/rv", title: "Revert" }),
+    ).mockImplementationOnce(async () => buildResponse({ id: 1, default_branch: "main" }));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const result = await client.revertCommit({ owner: "o", repo: "r", sha: "def" });
+    expect(result.commit?.sha).toBe("rv");
+    expect(result.commit?.message).toBe("Revert");
+    expect(fetchMock.mock.calls[0][0]).toBe("https://gl.example/api/v4/projects/o%2Fr");
+    expect(fetchMock.mock.calls[1][0]).toBe("https://gl.example/api/v4/projects/o%2Fr/repository/commits/def/revert");
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1].body))).toEqual({ branch: "main" });
+  });
+
+  it("cherryPickCommit passes message and dry_run through in the cherry_pick body", async () => {
+    const fetchMock = stubFetch(buildResponse({ id: "c", web_url: "https://gl.example/o/r/-/commit/c" }));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    await client.cherryPickCommit({
+      owner: "o",
+      repo: "r",
+      sha: "abc",
+      branch: "release",
+      message: "Backport",
+      dry_run: true,
+    });
+    const { url, init } = lastCall(fetchMock);
+    expect(url).toBe("https://gl.example/api/v4/projects/o%2Fr/repository/commits/abc/cherry_pick");
+    expect(JSON.parse(String(init.body))).toEqual({ branch: "release", message: "Backport", dry_run: true });
+  });
+
+  it("revertCommit and cherryPickCommit reject options GitLab's API does not accept", async () => {
     const fetchMock = stubFetch(buildResponse({}));
     const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
-    await expect(client.listProjects({ owner: "o", repo: "r" })).resolves.toEqual([]);
-    await expect(client.getProject({ owner: "o", repo: "r", id: 1 })).rejects.toThrow(GitLabApiError);
-    await expect(client.getProject({ owner: "o", repo: "r", id: 1 })).rejects.toThrow(
-      "GitLab API error (404)",
+    await expect(
+      client.revertCommit({ owner: "o", repo: "r", sha: "def", message: "custom" }),
+    ).rejects.toThrow(GitLabUnsupportedError);
+    await expect(
+      client.cherryPickCommit({ owner: "o", repo: "r", sha: "abc", new_branch: "b" }),
+    ).rejects.toThrow(GitLabUnsupportedError);
+    await expect(
+      client.cherryPickCommit({ owner: "o", repo: "r", sha: "abc", force_push: true }),
+    ).rejects.toThrow(GitLabUnsupportedError);
+    await expect(
+      client.revertCommit({ owner: "o", repo: "r", sha: "def", signoff: true }),
+    ).rejects.toThrow(GitLabUnsupportedError);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  // ── Projects & merge queue (no GitLab counterpart) ──
+
+  it("projects and merge queue have no GitLab counterpart and fail with typed errors before any fetch", async () => {
+    const fetchMock = stubFetch(buildResponse({}));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    await expect(client.listProjects({ owner: "o", repo: "r" })).rejects.toThrow(GitLabUnsupportedError);
+    await expect(client.getProject({ owner: "o", repo: "r", id: 1 })).rejects.toThrow(GitLabUnsupportedError);
+    await expect(client.listMergeQueue({ owner: "o", repo: "r", index: 1 })).rejects.toThrow(
+      GitLabUnsupportedError,
     );
     expect(fetchMock).not.toHaveBeenCalled();
   });
@@ -890,6 +1700,25 @@ describe("GitLabClient", () => {
     await client.removeIssueDependency({ owner: "o", repo: "r", index: 5, depIndex: 7 });
     expect(fetchMock.mock.calls[1][0]).toBe(
       "https://gl.example/api/v4/projects/o%2Fr/issues/5/links/11",
+    );
+  });
+
+  it("remove_issue_dependency encodes a hostile issue_link_id into the delete URL", async () => {
+    // The link id arrives as API JSON, so it is not trusted to be the number
+    // the interface promises — a value bearing `/` or `?` must stay encoded
+    // inside its path segment.
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        buildResponse([{ issue_link_id: "9/evil?id=1", link_type: "is_blocked_by", iid: 7, project_id: 1 }]),
+      )
+      .mockResolvedValueOnce(buildResponse(undefined, 204))
+      .mockResolvedValueOnce(buildResponse({ iid: 5 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    await client.removeIssueDependency({ owner: "o", repo: "r", index: 5, depIndex: 7 });
+    expect(fetchMock.mock.calls[1][0]).toBe(
+      "https://gl.example/api/v4/projects/o%2Fr/issues/5/links/9%2Fevil%3Fid%3D1",
     );
   });
 
@@ -1165,6 +1994,17 @@ describe("GitLabClient", () => {
     ).rejects.toThrow("GitLab merge request updates require at least one field to change");
   });
 
+  it("update_pull_request ignores content_version (GitLab has no optimistic lock)", async () => {
+    const fetchMock = stubFetch(buildResponse({ iid: 9 }));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    await client.updatePullRequest({
+      owner: "o", repo: "r", index: 9, body: "edited", content_version: 4,
+    });
+    const body = JSON.parse(lastCall(fetchMock).init.body as string);
+    expect(body.description).toBe("edited");
+    expect(body).not.toHaveProperty("content_version");
+  });
+
   it("merge_pull_request with Do=merge sends a plain merge", async () => {
     const fetchMock = stubFetch(buildResponse({ iid: 9, state: "merged" }));
     const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
@@ -1177,6 +2017,24 @@ describe("GitLabClient", () => {
     });
     expect(JSON.parse(lastCall(fetchMock).init.body as string)).toEqual({
       merge_commit_message: "title only",
+    });
+  });
+
+  it("merge_pull_request maps merge_message/merge_title onto GitLab's message fields", async () => {
+    const fetchMock = stubFetch(buildResponse({ iid: 9, state: "merged" }));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    await client.mergePullRequest({
+      owner: "o",
+      repo: "r",
+      index: 9,
+      Do: "squash",
+      mergeTitle: "T",
+      mergeMessage: "M",
+    });
+    expect(JSON.parse(lastCall(fetchMock).init.body as string)).toEqual({
+      squash: true,
+      merge_commit_message: "M",
+      squash_commit_message: "M",
     });
   });
 
@@ -1213,6 +2071,59 @@ describe("GitLabClient", () => {
     stubFetch(buildResponse({ id: 1 }));
     const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
     await expect(client.getRepo("o", "r")).resolves.toMatchObject({ id: 1 });
+  });
+
+  it("fork_repository: forkRepository POSTs to /fork with name/namespace_path", async () => {
+    const fork = {
+      id: 9, name: "my-fork", path_with_namespace: "org/r",
+      web_url: "https://gl.example/org/r",
+      http_url_to_repo: "https://gl.example/org/r.git", ssh_url_to_repo: "git@gl.example:org/r.git",
+    };
+    const fetchMock = stubFetch(buildResponse(fork, 202, "Accepted"));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const result = await client.forkRepository({ owner: "o", repo: "r", name: "my-fork", organization: "org" });
+    const { url, init } = lastCall(fetchMock);
+    expect(url).toBe("https://gl.example/api/v4/projects/o%2Fr/fork");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(init.body as string)).toEqual({ name: "my-fork", namespace_path: "org" });
+    expect(result).toEqual(fork);
+  });
+
+  it("fork_repository: falls back to the existing fork on 409 (user namespace)", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(buildResponse("Fork cannot be created as it already exists.", 409, "Conflict"))
+      .mockResolvedValueOnce(buildResponse({ id: 7, username: "me" }))
+      .mockResolvedValueOnce(buildResponse({ id: 9, name: "r", path_with_namespace: "me/r" }));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const result = await client.forkRepository({ owner: "o", repo: "r" });
+    expect(result).toEqual({ id: 9, name: "r", path_with_namespace: "me/r" });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock.mock.calls[0][0]).toBe("https://gl.example/api/v4/projects/o%2Fr/fork");
+    expect(fetchMock.mock.calls[1][0]).toBe("https://gl.example/api/v4/user");
+    // The fork keeps the source project's path (GitLab's `name` renames only
+    // the display name), so the GET addresses the path, not the display name.
+    expect(fetchMock.mock.calls[2][0]).toBe("https://gl.example/api/v4/projects/me%2Fr");
+  });
+
+  it("fork_repository: falls back under namespace_path without GET /user", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(buildResponse("conflict", 409, "Conflict"))
+      .mockResolvedValueOnce(buildResponse({ id: 9, name: "r", path_with_namespace: "org/r" }));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const result = await client.forkRepository({ owner: "o", repo: "r", organization: "org" });
+    expect(result).toEqual({ id: 9, name: "r", path_with_namespace: "org/r" });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1][0]).toBe("https://gl.example/api/v4/projects/org%2Fr");
+  });
+
+  it("fork_repository: propagates non-conflict errors", async () => {
+    stubFetch(buildResponse("forbidden", 403, "Forbidden"));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    await expect(client.forkRepository({ owner: "o", repo: "r" })).rejects.toThrow(
+      "GitLab API error (403): forbidden",
+    );
   });
 
   it("update_wiki_page rejects the message parameter", async () => {
@@ -1398,5 +2309,282 @@ describe("GitLabClient", () => {
     const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
     await client.addTopic("o", "r", "t");
     expect(JSON.parse(fetchMock.mock.calls[1][1].body as string)).toEqual({ topics: ["t"] });
+  });
+
+  it("degrades an unreadable error body to an empty string and falls back to statusText", async () => {
+    // The error body read itself fails (mock response without a stream body
+    // and a rejecting text()): the thrown GitLabApiError keeps the status and
+    // degrades the body to "", letting the message fall back to statusText.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 500,
+        statusText: "Internal Server Error",
+        json: async () => ({}),
+        text: () => Promise.reject(new Error("stream gone")),
+      }),
+    );
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const err = (await client.getIssue("o", "r", 1).catch((e: unknown) => e)) as GitLabApiError;
+    expect(err).toBeInstanceOf(GitLabApiError);
+    expect(err.status).toBe(500);
+    expect(err.body).toBe("");
+    expect(err.message).toBe("GitLab API error (500): Internal Server Error");
+  });
+
+  it("strips repeated trailing slashes from the baseUrl and preserves a non-root path", () => {
+    const multiSlash = new GitLabClient({ baseUrl: "https://gl.example///", token: "t" });
+    expect(multiSlash.getBaseUrl()).toBe("https://gl.example");
+
+    const trailingSubPath = new GitLabClient({ baseUrl: "https://gl.example/gitlab/", token: "t" });
+    expect(trailingSubPath.getBaseUrl()).toBe("https://gl.example/gitlab");
+
+    const subPath = new GitLabClient({ baseUrl: "https://gl.example/gitlab", token: "t" });
+    expect(subPath.getBaseUrl()).toBe("https://gl.example/gitlab");
+  });
+
+  it("fork_repository: 409 with no resolvable namespace rethrows the original conflict", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(
+        buildResponse("Fork cannot be created as it already exists.", 409, "Conflict"),
+      )
+      .mockResolvedValueOnce(buildResponse({ id: 7 })); // GET /user carries no username
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const err = (await client.forkRepository({ owner: "o", repo: "r" }).catch(
+      (e: unknown) => e,
+    )) as GitLabApiError;
+    expect(err).toBeInstanceOf(GitLabApiError);
+    expect(err.status).toBe(409);
+    expect(err.message).toContain("already exists");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1][0]).toBe("https://gl.example/api/v4/user");
+  });
+
+  it("list_pull_reviews returns no approval entries when the payload has no approved_by", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(buildResponse({ approved: true, approvals_required: 1, approvals_left: 1 }))
+      .mockResolvedValueOnce(buildResponse([]));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    await expect(client.listPullReviews({ owner: "o", repo: "r", index: 9 })).resolves.toEqual([]);
+  });
+
+  it("create_pull_review REQUEST_CHANGES without a body returns the id-0 placeholder review", async () => {
+    const fetchMock = stubFetch(buildResponse(undefined, 200));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const review = await client.createPullReview({
+      owner: "o",
+      repo: "r",
+      index: 9,
+      event: "REQUEST_CHANGES",
+    });
+    // No summary note is posted — only the unapprove call goes out — and the
+    // returned review keeps the REQUEST_CHANGES verdict with the zero note.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      "https://gl.example/api/v4/projects/o%2Fr/merge_requests/9/unapprove",
+    );
+    expect(review).toEqual({ id: 0, state: "REQUEST_CHANGES", body: "", comments_count: 0 });
+  });
+
+  it("list_pull_review_comments skips discussions without a notes array", async () => {
+    const fetchMock = stubFetch(
+      buildResponse([
+        { id: "d0" },
+        { id: "d1", notes: [{ id: 31, body: "thread", author: { id: 7 } }] },
+      ]),
+    );
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const comments = await client.listPullReviewComments({ owner: "o", repo: "r", index: 9 });
+    expect(lastCall(fetchMock).url).toBe(
+      "https://gl.example/api/v4/projects/o%2Fr/merge_requests/9/discussions?per_page=100&page=1",
+    );
+    expect(comments).toEqual([
+      { id: 31, body: "thread", user: { id: 7 }, path: "", created_at: undefined, updated_at: undefined },
+    ]);
+  });
+
+  it("resolve_review_comment skips a note-less discussion and resolves the matching one", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(
+        buildResponse([
+          { id: "d0" },
+          { id: "d1", notes: [{ id: 31, body: "thread" }] },
+        ]),
+      )
+      .mockResolvedValueOnce(buildResponse(undefined, 200));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    await client.resolveReviewComment({ owner: "o", repo: "r", index: 9, id: 31, resolved: true });
+    expect(fetchMock.mock.calls[1][0]).toBe(
+      "https://gl.example/api/v4/projects/o%2Fr/merge_requests/9/discussions/d1?resolved=true",
+    );
+  });
+
+  it("getFileContents falls back to empty defaults when the file record omits optional fields", async () => {
+    stubFetch(buildResponse({ encoding: "text" }));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const entry = await client.getFileContents({ owner: "o", repo: "r", filepath: "a.ts", ref: "dev" });
+    // Content absent → null, the non-base64 encoding is kept verbatim, and
+    // every identity/size field falls back to its empty default.
+    expect(entry).toEqual({
+      name: "",
+      path: "",
+      sha: "",
+      type: "file",
+      size: 0,
+      encoding: "text",
+      content: null,
+      download_url: null,
+    });
+  });
+
+  it("getFileContents falls back name→file_path and keeps encoding when base64 content is missing", async () => {
+    stubFetch(buildResponse({ file_path: "src/a.ts", encoding: "base64", blob_id: "b1", size: 3 }));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const entry = await client.getFileContents({ owner: "o", repo: "r", filepath: "src/a.ts", ref: "dev" });
+    // With no content to decode, the base64 encoding survives untouched.
+    expect(entry).toEqual({
+      name: "src/a.ts",
+      path: "src/a.ts",
+      sha: "b1",
+      type: "file",
+      size: 3,
+      encoding: "base64",
+      content: null,
+      download_url: null,
+    });
+  });
+
+  it("searchCode maps sparse blob hits onto the envelope defaults", async () => {
+    const fetchMock = stubFetch(buildResponse([{}, { filename: "readme.md" }]));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const result = await client.searchCode({ owner: "o", repo: "r", q: "x" });
+    expect(lastCall(fetchMock).url).toBe("https://gl.example/api/v4/projects/o%2Fr/search?scope=blobs&search=x");
+    expect(result.total_count).toBe(2);
+    expect(result.items[0]).toEqual({
+      name: "",
+      path: "",
+      language: undefined,
+      text_matches: undefined,
+    });
+    expect(result.items[1]).toEqual({
+      name: "readme.md",
+      path: "",
+      language: undefined,
+      text_matches: undefined,
+    });
+  });
+
+  it("cherry-pick/revert reject the author/committer/dates options (no GitLab identity/date mapping)", async () => {
+    const fetchMock = stubFetch(buildResponse({}));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    await expect(
+      client.cherryPickCommit({ owner: "o", repo: "r", sha: "abc", author: { name: "alice" } }),
+    ).rejects.toThrow("cherry_pick with author");
+    await expect(
+      client.cherryPickCommit({ owner: "o", repo: "r", sha: "abc", committer: { email: "b@x" } }),
+    ).rejects.toThrow("cherry_pick with committer");
+    await expect(
+      client.cherryPickCommit({
+        owner: "o",
+        repo: "r",
+        sha: "abc",
+        dates: { author: "2026-01-01T00:00:00Z" },
+      }),
+    ).rejects.toThrow("cherry_pick with dates");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("GitLabClient response body caps (audit F5)", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  /** A real `Response` (streaming `body`) built from text chunks. */
+  function streamResponse(chunks: string[], status = 200, statusText = "OK"): Response {
+    const encoder = new TextEncoder();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(encoder.encode(chunk));
+        controller.close();
+      },
+    });
+    return new Response(body, { status, statusText });
+  }
+
+  it("rejects a success body over the 10 MiB cap with a fixed message (streamed body)", async () => {
+    const overCap = "x".repeat(10 * 1024 * 1024 + 1);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(overCap)));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    await expect(client.listIssues({ owner: "o", repo: "r" })).rejects.toThrow(
+      "GitLab API response too large: the body exceeds the 10485760 byte cap (status 200).",
+    );
+  });
+
+  it("admits a streaming success body of exactly the 10 MiB cap", async () => {
+    const atCap = "[]".padEnd(10 * 1024 * 1024, " ");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(atCap)));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    await expect(client.listIssues({ owner: "o", repo: "r" })).resolves.toEqual([]);
+  });
+
+  it("keeps an error body of exactly the 64 KiB cap verbatim", async () => {
+    const atCap = "e".repeat(64 * 1024);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
+      streamResponse([atCap], 502, "Bad Gateway"),
+    ));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const err = (await client.getIssue("o", "r", 1).catch((e: unknown) => e)) as GitLabApiError;
+    expect(err).toBeInstanceOf(GitLabApiError);
+    expect(err.status).toBe(502);
+    expect(err.body).toBe(atCap);
+  });
+
+  it("replaces an error body over the 64 KiB cap with the fixed placeholder (streamed body)", async () => {
+    const overCap = "y".repeat(64 * 1024 + 1);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
+      streamResponse([overCap], 500, "Internal Server Error"),
+    ));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const err = (await client.getIssue("o", "r", 1).catch((e: unknown) => e)) as GitLabApiError;
+    expect(err).toBeInstanceOf(GitLabApiError);
+    expect(err.status).toBe(500);
+    expect(err.message).toContain("GitLab API error (500)");
+    expect(err.message).toContain("(error body omitted: over the 64 KiB error-body cap)");
+    expect(err.message).not.toContain("yyyyy");
+  });
+
+  it("keeps a small error body verbatim through the streaming path", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
+      streamResponse(["proj", "ect not found"], 404, "Not Found"),
+    ));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    await expect(client.getIssue("o", "r", 1)).rejects.toThrow(
+      "GitLab API error (404): project not found",
+    );
+  });
+
+  it("caps bodies read through the text() fallback (mock responses without a stream body)", async () => {
+    const overCap = "z".repeat(10 * 1024 * 1024 + 1);
+    stubFetch(buildResponse(overCap));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    await expect(client.listIssues({ owner: "o", repo: "r" })).rejects.toThrow(
+      /body exceeds the 10485760 byte cap/,
+    );
+  });
+
+  it("caps error bodies read through the text() fallback (mock responses without a stream body)", async () => {
+    stubFetch(buildResponse("e".repeat(64 * 1024 + 1), 503, "Service Unavailable"));
+    const client = new GitLabClient({ baseUrl: "https://gl.example", token: "t" });
+    const err = (await client.getIssue("o", "r", 1).catch((e: unknown) => e)) as GitLabApiError;
+    expect(err).toBeInstanceOf(GitLabApiError);
+    expect(err.status).toBe(503);
+    expect(err.message).toContain("(error body omitted: over the 64 KiB error-body cap)");
+    expect(err.body).not.toContain("eeeee");
   });
 });

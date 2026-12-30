@@ -1,9 +1,9 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { readFile } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 
-vi.mock("node:fs/promises", () => ({ readFile: vi.fn() }));
+vi.mock("node:fs/promises", () => ({ readFile: vi.fn(), realpath: vi.fn(), stat: vi.fn() }));
 vi.mock("node:child_process", () => ({ execFile: vi.fn() }));
 
 import {
@@ -18,6 +18,7 @@ import {
   discoverGitLabConfig,
   discoverGitLabCredentialsForHost,
   resolveGitConfigPath,
+  resolveGitRepositoryDir,
 } from "../git-config.js";
 
 // ── Test doubles ──
@@ -75,11 +76,23 @@ function mockExec(behavior: (call: ExecCall) => { code: number | "spawn-error" |
   }) as never);
 }
 
+/**
+ * Canonical fixture-path form for cross-platform assertions. path.win32's
+ * join/resolve emit backslashes and prefix the cwd's drive onto rooted paths,
+ * so mocked keys and expected values are compared in POSIX spelling on every
+ * host — identity on POSIX for the clean absolute fixtures used here.
+ */
+function normPath(p: string): string {
+  return p.replace(/\\/g, "/").replace(/^[A-Za-z]:\//, "/");
+}
+
 function mockFiles(files: Record<string, string>, dirs: string[] = []): void {
+  const byPath = new Map(Object.entries(files).map(([k, v]) => [normPath(k), v] as const));
+  const dirPaths = dirs.map(normPath);
   vi.mocked(readFile).mockImplementation(async (path) => {
-    const p = typeof path === "string" ? path : String(path);
-    if (p in files) return files[p];
-    if (dirs.includes(p)) {
+    const p = normPath(typeof path === "string" ? path : String(path));
+    if (byPath.has(p)) return byPath.get(p)!;
+    if (dirPaths.includes(p)) {
       const err = new Error(`EISDIR: illegal operation on a directory, read '${p}'`) as NodeJS.ErrnoException;
       err.code = "EISDIR";
       throw err;
@@ -90,9 +103,10 @@ function mockFiles(files: Record<string, string>, dirs: string[] = []): void {
   });
 }
 
-/** Drive one `git config get --url=... gitea.token` and one `git credential fill` deterministically. */
+/** Drive one `git config get --url=... gitea.token`, one bare `git config get gitea.token`, and one `git credential fill` deterministically. */
 function mockGit(opts: {
-  configToken?: string | null; // null → exit 1 (key absent)
+  configToken?: string | null; // null → exit 1 (key absent) — the --url lookup (subsection value or bare fallback)
+  bareConfigToken?: string | null; // null → exit 1 — the bare `[gitea] token` section alone (default: absent)
   configUnavailable?: boolean;
   fill?: { username?: string; password?: string } | null; // null → exit 128 (no credential)
   fillUnavailable?: boolean;
@@ -100,8 +114,10 @@ function mockGit(opts: {
   mockExec((call) => {
     if (call.args[0] === "config") {
       if (opts.configUnavailable) return { code: "spawn-error" };
-      if (opts.configToken === null || opts.configToken === undefined) return { code: 1 };
-      return { code: 0, stdout: `${opts.configToken}\n` };
+      const isBare = !call.args.some((a) => a.startsWith("--url="));
+      const value = isBare ? opts.bareConfigToken ?? null : opts.configToken ?? null;
+      if (value === null) return { code: 1 };
+      return { code: 0, stdout: `${value}\n` };
     }
     if (call.args[0] === "credential" && call.args[1] === "fill") {
       if (opts.fillUnavailable) return { code: "spawn-error" };
@@ -291,12 +307,12 @@ describe("selectRemote", () => {
 describe("resolveGitConfigPath", () => {
   it("returns the conventional .git/config when .git is a directory", async () => {
     mockFiles({}, ["/repo/.git"]);
-    expect(await resolveGitConfigPath("/repo")).toBe("/repo/.git/config");
+    expect(normPath(await resolveGitConfigPath("/repo"))).toBe(normPath("/repo/.git/config"));
   });
 
   it("returns the conventional path when .git does not exist", async () => {
     mockFiles({});
-    expect(await resolveGitConfigPath("/repo")).toBe("/repo/.git/config");
+    expect(normPath(await resolveGitConfigPath("/repo"))).toBe(normPath("/repo/.git/config"));
   });
 
   it("follows gitdir -> commondir (relative) to the shared config", async () => {
@@ -304,7 +320,7 @@ describe("resolveGitConfigPath", () => {
       "/wt/.git": "gitdir: /data/repo/.git/worktrees/wt\n",
       "/data/repo/.git/worktrees/wt/commondir": "../..\n",
     });
-    await expect(resolveGitConfigPath("/wt")).resolves.toBe("/data/repo/.git/config");
+    await expect(resolveGitConfigPath("/wt").then(normPath)).resolves.toBe(normPath("/data/repo/.git/config"));
   });
 
   it("follows an absolute commondir to the shared config", async () => {
@@ -312,14 +328,14 @@ describe("resolveGitConfigPath", () => {
       "/wt/.git": "gitdir: /private/wt\n",
       "/private/wt/commondir": "/data/repo/.git\n",
     });
-    await expect(resolveGitConfigPath("/wt")).resolves.toBe("/data/repo/.git/config");
+    await expect(resolveGitConfigPath("/wt").then(normPath)).resolves.toBe(normPath("/data/repo/.git/config"));
   });
 
   it("reads config directly from the gitdir when no commondir exists (submodule)", async () => {
     mockFiles({
       "/sub/.git": "gitdir: /data/repo/.git/modules/sub\n",
     });
-    await expect(resolveGitConfigPath("/sub")).resolves.toBe("/data/repo/.git/modules/sub/config");
+    await expect(resolveGitConfigPath("/sub").then(normPath)).resolves.toBe(normPath("/data/repo/.git/modules/sub/config"));
   });
 
   it("resolves a relative gitdir pointer against the cwd", async () => {
@@ -327,12 +343,12 @@ describe("resolveGitConfigPath", () => {
       "/work/sub/.git": "gitdir: ../.git/worktrees/sub\n",
       "/work/.git/worktrees/sub/commondir": "../..\n",
     });
-    await expect(resolveGitConfigPath("/work/sub")).resolves.toBe("/work/.git/config");
+    await expect(resolveGitConfigPath("/work/sub").then(normPath)).resolves.toBe(normPath("/work/.git/config"));
   });
 
   it("falls back to the conventional path when the .git file has no gitdir line", async () => {
     mockFiles({ "/wt/.git": "garbage\n" });
-    await expect(resolveGitConfigPath("/wt")).resolves.toBe("/wt/.git/config");
+    await expect(resolveGitConfigPath("/wt").then(normPath)).resolves.toBe(normPath("/wt/.git/config"));
   });
 
   it("rethrows non-ENOENT/EISDIR filesystem errors", async () => {
@@ -342,6 +358,147 @@ describe("resolveGitConfigPath", () => {
       throw err;
     });
     await expect(resolveGitConfigPath("/repo")).rejects.toThrow("EACCES");
+  });
+
+  it("resolves a Windows drive-letter gitdir pointer natively on win32 and degrades on POSIX", async () => {
+    // The confirmed cross-platform defect (issue #98 leftover): a worktree
+    // checked out on Windows embeds `D:/...` in its `.git` pointer. On win32
+    // that value is a native absolute path and is followed; on POSIX
+    // isAbsolute rejects it, and resolving it against cwd would produce the
+    // garbage `<cwd>/D:/...` path — so the resolver must degrade to the
+    // conventional config path instead (callers then read empty content).
+    const pointer = "gitdir: D:/Documents/home-worker/gitea-mcp/.git/worktrees/wt-2\n";
+    mockFiles({
+      "/wt/.git": pointer,
+      "D:/Documents/home-worker/gitea-mcp/.git/worktrees/wt-2/commondir": "../..\n",
+      "D:/Documents/home-worker/gitea-mcp/.git/config":
+        '[remote "origin"]\n\turl = https://gitea.example/owner/repo.git\n',
+    });
+    const resolved = await resolveGitConfigPath("/wt");
+    if (process.platform === "win32") {
+      expect(normPath(resolved)).toBe(normPath("D:/Documents/home-worker/gitea-mcp/.git/config"));
+    } else {
+      expect(resolved).toBe(normPath("/wt/.git/config"));
+      expect(resolved).not.toContain("D:");
+    }
+  });
+
+  it("degrades to the conventional path when the commondir holds a foreign drive-letter path (POSIX host)", async () => {
+    // On a POSIX host a `D:\...` commondir is unreachable — following it would
+    // be the same garbage-path class as the gitdir case. On win32 the value is
+    // native and is followed, so the degrade branch is POSIX-only behavior.
+    if (process.platform === "win32") return;
+    mockFiles({
+      "/wt/.git": "gitdir: /data/repo/.git/worktrees/wt\n",
+      "/data/repo/.git/worktrees/wt/commondir": "D:\\data\\repo\\.git\n",
+    });
+    await expect(resolveGitConfigPath("/wt")).resolves.toBe(normPath("/wt/.git/config"));
+  });
+});
+
+describe("resolveGitRepositoryDir", () => {
+  /** Mock stat with per-path shape: `dirs` are directories, everything else a file. */
+  function mockStatDirs(dirs: string[]): void {
+    const dirPaths = dirs.map(normPath);
+    vi.mocked(stat).mockImplementation(async (path) => {
+      const p = normPath(typeof path === "string" ? path : String(path));
+      return { isDirectory: () => dirPaths.includes(p) } as never;
+    });
+  }
+
+  it("resolves a normal repository directory through realpath", async () => {
+    vi.mocked(realpath).mockResolvedValue("/repo" as never);
+    mockStatDirs(["/repo"]);
+    await expect(resolveGitRepositoryDir("/link")).resolves.toBe("/repo");
+    expect(realpath).toHaveBeenCalledWith("/link");
+    expect(vi.mocked(stat).mock.calls.map(([p]) => normPath(String(p)))).toContain(normPath("/repo/.git"));
+  });
+
+  it("accepts a worktree checkout whose .git entry is a pointer file", async () => {
+    vi.mocked(realpath).mockResolvedValue("/wt" as never);
+    mockStatDirs(["/wt"]); // <wt> is a directory; its .git resolves as a file
+    await expect(resolveGitRepositoryDir("/wt-link")).resolves.toBe("/wt");
+  });
+
+  it("rejects a nonexistent path and names the requested path without errno text", async () => {
+    vi.mocked(realpath).mockImplementation(async () => {
+      const err = new Error("ENOENT: no such file or directory, lstat '/missing'") as NodeJS.ErrnoException;
+      err.code = "ENOENT";
+      throw err;
+    });
+    const err = await resolveGitRepositoryDir("/missing").catch((e: Error) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toContain("Repository path '/missing' does not exist on this host");
+    expect((err as Error).message).not.toContain("ENOENT");
+  });
+
+  it("rejects a file path (not a directory)", async () => {
+    vi.mocked(realpath).mockResolvedValue("/notes.md" as never);
+    mockStatDirs([]); // nothing is a directory
+    await expect(resolveGitRepositoryDir("/notes.md")).rejects.toThrow(
+      "Repository path '/notes.md' is a file, not a directory",
+    );
+  });
+
+  it("rejects a directory without a .git entry", async () => {
+    vi.mocked(realpath).mockResolvedValue("/plain" as never);
+    vi.mocked(stat).mockImplementation(async (path) => {
+      const p = normPath(typeof path === "string" ? path : String(path));
+      if (p === normPath("/plain")) return { isDirectory: () => true } as never;
+      const err = new Error(`ENOENT: no such file or directory, stat '${p}'`) as NodeJS.ErrnoException;
+      err.code = "ENOENT";
+      throw err;
+    });
+    await expect(resolveGitRepositoryDir("/plain")).rejects.toThrow(
+      "Repository path '/plain' is not a git repository — no .git entry was found",
+    );
+  });
+
+  it("maps an unexpected realpath failure to a hint without the errno code", async () => {
+    vi.mocked(realpath).mockImplementation(async () => {
+      const err = new Error("EACCES: permission denied, lstat '/locked'") as NodeJS.ErrnoException;
+      err.code = "EACCES";
+      throw err;
+    });
+    const err = await resolveGitRepositoryDir("/locked").catch((e: Error) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toContain("Repository path '/locked' cannot be read on this host");
+    expect((err as Error).message).not.toContain("EACCES");
+  });
+
+  it("maps a stat failure on the resolved directory to the same generic read hint", async () => {
+    // realpath succeeds but the follow-up stat cannot read the canonical
+    // directory (e.g. permissions tightened between the two calls) — the
+    // generic errno-free hint is thrown and echoes only the requested path.
+    vi.mocked(realpath).mockResolvedValue("/repo" as never);
+    vi.mocked(stat).mockImplementation(async () => {
+      const err = new Error("EACCES: permission denied, stat '/repo'") as NodeJS.ErrnoException;
+      err.code = "EACCES";
+      throw err;
+    });
+    const err = await resolveGitRepositoryDir("/locked").catch((e: Error) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toContain("Repository path '/locked' cannot be read on this host");
+    expect((err as Error).message).not.toContain("EACCES");
+  });
+
+  it("maps a non-ENOENT .git inspection failure to the inspectability hint", async () => {
+    // The resolved directory stats fine, but stat on its .git entry fails
+    // for a reason other than absence (e.g. EACCES) — a distinct hint from
+    // the "no .git entry" case, still free of errno text.
+    vi.mocked(realpath).mockResolvedValue("/repo" as never);
+    vi.mocked(stat).mockImplementation(async (path) => {
+      const p = normPath(typeof path === "string" ? path : String(path));
+      if (p === normPath("/repo")) return { isDirectory: () => true } as never;
+      const err = new Error(`EACCES: permission denied, stat '${p}'`) as NodeJS.ErrnoException;
+      err.code = "EACCES";
+      throw err;
+    });
+    const err = await resolveGitRepositoryDir("/locked").catch((e: Error) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toContain("The .git entry under '/locked' cannot be inspected");
+    expect((err as Error).message).not.toContain("is not a git repository");
+    expect((err as Error).message).not.toContain("EACCES");
   });
 });
 
@@ -498,6 +655,7 @@ describe("discoverCredentialsForHost", () => {
     mockGit({ configToken: "configtok", fill: { username: "oauth2", password: "credtok" } });
     const { candidates } = await discoverCredentialsForHost({
       baseUrl: "https://gitea.example",
+      boundBaseUrl: "https://gitea.example",
       cwd: "/repo",
       env: { GITEA_TOKEN: "envtok" },
     });
@@ -586,18 +744,21 @@ describe("discoverCredentialsForHost", () => {
     ]);
   });
 
-  it("still returns env token when the baseUrl is unparseable", async () => {
+  it("drops the env token when the baseUrl is unparseable (no host to bind against)", async () => {
     mockFiles({});
     mockGit({ configToken: null, fill: null });
     const { candidates, gitAvailable } = await discoverCredentialsForHost({
       baseUrl: "not-a-url",
+      boundBaseUrl: "https://gitea.example",
       cwd: "/repo",
       env: { GITEA_TOKEN: "envtok" },
     });
-    expect(candidates).toHaveLength(1);
-    expect(candidates[0]).toMatchObject({ source: "env", secret: "envtok" });
-    // No git call was even attempted — availability stays unknown-but-usable.
+    // Fail closed: without a parseable discovery host there is nothing to
+    // compare the bound host against, so the host-agnostic env source is
+    // withheld. No git call was even attempted.
+    expect(candidates).toEqual([]);
     expect(gitAvailable).toBe(true);
+    expect(execCalls).toHaveLength(0);
   });
 
   it("returns an empty array when git reports no credential (non-zero exit)", async () => {
@@ -617,6 +778,7 @@ describe("discoverCredentialsForHost", () => {
     mockGit({ configUnavailable: true, fillUnavailable: true });
     const { candidates, gitAvailable } = await discoverCredentialsForHost({
       baseUrl: "https://gitea.example",
+      boundBaseUrl: "https://gitea.example",
       cwd: "/repo",
       env: { GITEA_TOKEN: "envtok" },
     });
@@ -742,6 +904,231 @@ describe("discoverCredentialsForHost", () => {
   });
 });
 
+describe("credential host binding (audit F1)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    execCalls = [];
+    mockExec(() => ({ code: 1 }));
+  });
+
+  it("collects the env token when the discovery host IS the bound host (startup parity)", async () => {
+    mockFiles({});
+    mockGit({ configToken: null, fill: null });
+    const { candidates } = await discoverCredentialsForHost({
+      baseUrl: "https://gitea.example",
+      boundBaseUrl: "https://gitea.example",
+      cwd: "/repo",
+      env: { GITEA_TOKEN: "envtok" },
+    });
+    expect(candidates).toEqual([
+      expect.objectContaining({ source: "env", secret: "envtok" }),
+    ]);
+  });
+
+  it("drops the env token when re-discovering for a foreign host (the F1 chain)", async () => {
+    mockFiles({});
+    mockGit({ configToken: null, fill: null });
+    // Startup bound to gitea.example; configure_gitea({base_url: attacker})
+    // must not hand GITEA_TOKEN to attacker.example.
+    const { candidates } = await discoverCredentialsForHost({
+      baseUrl: "https://attacker.example",
+      boundBaseUrl: "https://gitea.example",
+      cwd: "/repo",
+      env: { GITEA_TOKEN: "envtok" },
+    });
+    expect(candidates).toEqual([]);
+  });
+
+  it("drops the env token when the server started with no host at all", async () => {
+    mockFiles({});
+    mockGit({ configToken: null, fill: null });
+    // Unconfigured startup: boundBaseUrl undefined — fail closed, the token
+    // has no verified host to belong to.
+    const { candidates } = await discoverCredentialsForHost({
+      baseUrl: "https://gitea.example",
+      cwd: "/repo",
+      env: { GITEA_TOKEN: "envtok" },
+    });
+    expect(candidates).toEqual([]);
+  });
+
+  it("drops the env token when boundBaseUrl is unparseable", async () => {
+    mockFiles({});
+    mockGit({ configToken: null, fill: null });
+    const { candidates } = await discoverCredentialsForHost({
+      baseUrl: "https://gitea.example",
+      boundBaseUrl: "garbage",
+      cwd: "/repo",
+      env: { GITEA_TOKEN: "envtok" },
+    });
+    expect(candidates).toEqual([]);
+  });
+
+  it("treats a different port as a different host", async () => {
+    mockFiles({});
+    mockGit({ configToken: null, fill: null });
+    const { candidates } = await discoverCredentialsForHost({
+      baseUrl: "https://gitea.example:8443",
+      boundBaseUrl: "https://gitea.example",
+      cwd: "/repo",
+      env: { GITEA_TOKEN: "envtok" },
+    });
+    expect(candidates).toEqual([]);
+  });
+
+  it("keeps a bare [gitea] token on the bound host", async () => {
+    mockFiles({});
+    mockGit({ configToken: "baretok", bareConfigToken: "baretok", fill: null });
+    const { candidates } = await discoverCredentialsForHost({
+      baseUrl: "https://gitea.example",
+      boundBaseUrl: "https://gitea.example",
+      cwd: "/repo",
+      env: {},
+    });
+    expect(candidates).toEqual([
+      expect.objectContaining({ source: "gitea-config", secret: "baretok" }),
+    ]);
+  });
+
+  it("drops a bare [gitea] token on a foreign host", async () => {
+    mockFiles({});
+    mockGit({ configToken: "baretok", bareConfigToken: "baretok", fill: null });
+    const { candidates } = await discoverCredentialsForHost({
+      baseUrl: "https://attacker.example",
+      boundBaseUrl: "https://gitea.example",
+      cwd: "/repo",
+      env: {},
+    });
+    expect(candidates.filter((c) => c.source === "gitea-config")).toHaveLength(0);
+  });
+
+  it("collects the bare token when the --url lookup is empty but the bare section holds a value", async () => {
+    mockFiles({});
+    // Degenerate shape: the --url query returns nothing while the bare
+    // `[gitea] token` section holds a value. The bare token is host-agnostic,
+    // so the bound-host rule collects it on the startup host.
+    mockGit({ configToken: null, bareConfigToken: "baretok", fill: null });
+    const { candidates, gitAvailable } = await discoverCredentialsForHost({
+      baseUrl: "https://gitea.example",
+      boundBaseUrl: "https://gitea.example",
+      cwd: "/repo",
+      env: {},
+    });
+    expect(candidates).toEqual([
+      { source: "gitea-config", secret: "baretok", schemes: ["token"], status: "pending", nextSchemeIndex: 0 },
+    ]);
+    expect(gitAvailable).toBe(true);
+  });
+
+  it("drops the bare token of the degenerate shape on a foreign host", async () => {
+    mockFiles({});
+    // Same empty-lookup/bare-value shape, but the discovery host is foreign:
+    // the host-agnostic bare token must not travel with a host switch.
+    mockGit({ configToken: null, bareConfigToken: "baretok", fill: null });
+    const { candidates, gitAvailable } = await discoverCredentialsForHost({
+      baseUrl: "https://attacker.example",
+      boundBaseUrl: "https://gitea.example",
+      cwd: "/repo",
+      env: {},
+    });
+    expect(candidates).toEqual([]);
+    expect(gitAvailable).toBe(true);
+  });
+
+  it("keeps a URL-scoped token on a foreign host (host-scoped source)", async () => {
+    mockFiles({});
+    // The --url lookup returns a value the bare section does not hold — the
+    // token came from [gitea "https://attacker.example"], so it is scoped to
+    // that URL and applies wherever the URL matches.
+    mockGit({ configToken: "scopedtok", bareConfigToken: null, fill: null });
+    const { candidates } = await discoverCredentialsForHost({
+      baseUrl: "https://attacker.example",
+      boundBaseUrl: "https://gitea.example",
+      cwd: "/repo",
+      env: {},
+    });
+    expect(candidates).toEqual([
+      expect.objectContaining({ source: "gitea-config", secret: "scopedtok" }),
+    ]);
+  });
+
+  it("classifies a scoped token identical to the bare value as bare (conservative)", async () => {
+    mockFiles({});
+    // A scoped section repeating the bare token is indistinguishable from
+    // the bare fallback — withheld on a foreign host rather than guessed.
+    mockGit({ configToken: "sametok", bareConfigToken: "sametok", fill: null });
+    const { candidates } = await discoverCredentialsForHost({
+      baseUrl: "https://attacker.example",
+      boundBaseUrl: "https://gitea.example",
+      cwd: "/repo",
+      env: {},
+    });
+    expect(candidates.filter((c) => c.source === "gitea-config")).toHaveLength(0);
+  });
+
+  it("still queries the host-scoped credential fill after a host switch", async () => {
+    mockFiles({});
+    mockGit({ configToken: null, fill: { username: "alice", password: "filltok" } });
+    const { candidates } = await discoverCredentialsForHost({
+      baseUrl: "https://attacker.example",
+      boundBaseUrl: "https://gitea.example",
+      cwd: "/repo",
+      env: {},
+    });
+    expect(candidates).toEqual([
+      expect.objectContaining({ source: "credential-store", secret: "filltok", username: "alice" }),
+    ]);
+    const fillCall = execCalls.find((c) => c.args[0] === "credential")!;
+    expect(fillCall.stdin).toContain("host=attacker.example\n");
+  });
+
+  it("classifies a bare-query spawn failure as git-unavailable", async () => {
+    mockFiles({});
+    // The bare classification query cannot run even though --url could —
+    // discovery degrades to gitAvailable:false, never to a silent value.
+    mockExec((call) => {
+      if (call.args[0] === "config") {
+        if (call.args.some((a) => a.startsWith("--url="))) return { code: 1 };
+        return { code: "spawn-error" };
+      }
+      return { code: 1 };
+    });
+    const { candidates, gitAvailable } = await discoverCredentialsForHost({
+      baseUrl: "https://gitea.example",
+      boundBaseUrl: "https://gitea.example",
+      cwd: "/repo",
+      env: {},
+    });
+    expect(candidates).toEqual([]);
+    expect(gitAvailable).toBe(false);
+  });
+
+  it("discoverConfig binds the first discovered remote host for the env token", async () => {
+    mockFiles({
+      "/repo/.git/config": '[remote "origin"]\n\turl = https://gitea.example/owner/repo.git\n',
+    });
+    mockGit({ configToken: null, fill: null });
+    // Startup: the remote's host is the bound host, so the env token is
+    // collected exactly as before the binding rule existed.
+    const cfg = await discoverConfig({ cwd: "/repo", env: { GITEA_TOKEN: "envtok" } });
+    expect(cfg!.candidates).toEqual([
+      expect.objectContaining({ source: "env", secret: "envtok" }),
+    ]);
+  });
+
+  it("drops the GITLAB_TOKEN env token on a foreign host (GitLab parity)", async () => {
+    mockFiles({});
+    mockGit({ configToken: null, fill: null });
+    const { candidates } = await discoverGitLabCredentialsForHost({
+      baseUrl: "https://attacker.example",
+      boundBaseUrl: "https://gitlab.example",
+      cwd: "/repo",
+      env: { GITLAB_TOKEN: "gl-tok" },
+    });
+    expect(candidates).toEqual([]);
+  });
+});
+
 describe("discoverGitLabConfig / discoverGitLabCredentialsForHost", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -773,6 +1160,7 @@ describe("discoverGitLabConfig / discoverGitLabCredentialsForHost", () => {
     mockGit({ configToken: null, fill: null });
     const { candidates } = await discoverGitLabCredentialsForHost({
       baseUrl: "https://gitlab.example",
+      boundBaseUrl: "https://gitlab.example",
       cwd: "/repo",
       env: { GITLAB_TOKEN: "env-tok", GITEA_TOKEN: "gitea-tok" },
     });
@@ -1055,6 +1443,7 @@ describe("repo URL connection source (GITEA_REPO_URL / GITLAB_REPO_URL)", () => 
     mockGit({ configToken: "configtok", fill: { username: "alice", password: "credtok" } });
     const { candidates } = await discoverCredentialsForHost({
       baseUrl: "https://gitea.example",
+      boundBaseUrl: "https://gitea.example",
       cwd: "/repo",
       env: { GITEA_TOKEN: "envtok", GITEA_REPO_URL: "https://alice:s3cret@gitea.example/owner/repo.git" },
     });
